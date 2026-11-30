@@ -1,0 +1,3 @@
+../Core/Src/w5500_test_task.c:50:13:TestPass	1
+../Core/Src/w5500_test_task.c:57:13:TestFail	1
+../Core/Src/w5500_test_task.c:70:6:W5500_TestTask	13

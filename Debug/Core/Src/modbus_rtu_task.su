@@ -1,0 +1,2 @@
+../Core/Src/modbus_rtu_task.c:30:20:ModbusRTU_GetStatusString	16	static
+../Core/Src/modbus_rtu_task.c:59:6:ModbusRTUTask	32	static

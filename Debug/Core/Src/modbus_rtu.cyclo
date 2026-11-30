@@ -1,0 +1,11 @@
+../Core/Src/modbus_rtu.c:23:10:ModbusRTU_CalculateCRC	5
+../Core/Src/modbus_rtu.c:59:25:RTU_TransmitRequest	5
+../Core/Src/modbus_rtu.c:85:25:RTU_ReceiveBytes	5
+../Core/Src/modbus_rtu.c:108:25:RTU_CheckCRC	4
+../Core/Src/modbus_rtu.c:140:25:RTU_ReceiveException	5
+../Core/Src/modbus_rtu.c:184:25:RTU_ReadRegisters	18
+../Core/Src/modbus_rtu.c:316:18:ModbusRTU_ReadHoldingRegisters	1
+../Core/Src/modbus_rtu.c:336:18:ModbusRTU_ReadInputRegisters	1
+../Core/Src/modbus_rtu.c:366:25:RTU_WriteRequest	9
+../Core/Src/modbus_rtu.c:453:18:ModbusRTU_WriteSingleRegister	4
+../Core/Src/modbus_rtu.c:496:18:ModbusRTU_WriteMultipleRegisters	9

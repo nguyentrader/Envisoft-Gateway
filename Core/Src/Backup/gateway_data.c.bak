@@ -1,0 +1,108 @@
+/*
+ * gateway_data.c
+ *
+ *  Created on: 30 Nov 2026
+ *      Author: LE TRAN NGUYEN
+ */
+
+#include "gateway_data.h"
+#include <string.h>
+
+osMutexId_t GatewayDataMutex;
+osMutexId_t GatewayW5500Mutex;
+
+static GatewayData_t gateway_data;
+
+void GatewayData_Init(void)
+{
+    const osMutexAttr_t data_mutex_attr = {
+        .name = "GatewayDataMutex"
+    };
+
+    const osMutexAttr_t w5500_mutex_attr = {
+        .name = "W5500Mutex"
+    };
+
+    GatewayDataMutex = osMutexNew(&data_mutex_attr);
+    GatewayW5500Mutex = osMutexNew(&w5500_mutex_attr);
+
+    if (GatewayDataMutex == NULL || GatewayW5500Mutex == NULL)
+    {
+        Error_Handler();
+    }
+
+    /* Khởi tạo các biến dữ liệu gateway tại đây */
+}
+
+void GatewayData_UpdateTCP(const uint16_t *registers, uint8_t success)
+{
+    if (GatewayDataMutex == NULL)
+        return;
+
+    if (osMutexAcquire(GatewayDataMutex, osWaitForever) != osOK)
+        return;
+
+    if (success && registers != NULL)
+    {
+        memcpy(gateway_data.tcp_registers,
+               registers,
+               sizeof(gateway_data.tcp_registers));
+
+        gateway_data.tcp_valid = 1;
+    }
+    else
+    {
+        gateway_data.tcp_valid = 0;
+    }
+
+    osMutexRelease(GatewayDataMutex);
+}
+
+void GatewayData_UpdateRTU(const uint16_t *registers, uint8_t success)
+{
+    if (GatewayDataMutex == NULL)
+        return;
+
+    if (osMutexAcquire(GatewayDataMutex, osWaitForever) != osOK)
+        return;
+
+    if (success && registers != NULL)
+    {
+        memcpy(gateway_data.rtu_registers,
+               registers,
+               sizeof(gateway_data.rtu_registers));
+
+        gateway_data.rtu_valid = 1;
+    }
+    else
+    {
+        gateway_data.rtu_valid = 0;
+    }
+
+    osMutexRelease(GatewayDataMutex);
+}
+
+void GatewayData_GetSnapshot(GatewayData_t *snapshot)
+{
+    if (snapshot == NULL || GatewayDataMutex == NULL)
+        return;
+
+    if (osMutexAcquire(GatewayDataMutex, osWaitForever) != osOK)
+        return;
+
+    memcpy(snapshot, &gateway_data, sizeof(GatewayData_t));
+
+    osMutexRelease(GatewayDataMutex);
+}
+
+void GatewayW5500_Lock(void)
+{
+    if (GatewayW5500Mutex != NULL)
+        osMutexAcquire(GatewayW5500Mutex, osWaitForever);
+}
+
+void GatewayW5500_Unlock(void)
+{
+    if (GatewayW5500Mutex != NULL)
+        osMutexRelease(GatewayW5500Mutex);
+}

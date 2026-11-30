@@ -1,0 +1,6 @@
+../Core/Src/gateway_data.c:23:6:GatewayData_Init	3
+../Core/Src/gateway_data.c:50:6:GatewayData_UpdateTCP	5
+../Core/Src/gateway_data.c:87:6:GatewayData_UpdateRTU	5
+../Core/Src/gateway_data.c:124:9:GatewayData_GetSnapshot	4
+../Core/Src/gateway_data.c:158:6:GatewayW5500_Lock	2
+../Core/Src/gateway_data.c:170:6:GatewayW5500_Unlock	2

@@ -1,0 +1,6 @@
+../Core/Src/gateway_data.c:23:6:GatewayData_Init	40	static
+../Core/Src/gateway_data.c:50:6:GatewayData_UpdateTCP	16	static
+../Core/Src/gateway_data.c:87:6:GatewayData_UpdateRTU	16	static
+../Core/Src/gateway_data.c:124:9:GatewayData_GetSnapshot	16	static
+../Core/Src/gateway_data.c:158:6:GatewayW5500_Lock	8	static
+../Core/Src/gateway_data.c:170:6:GatewayW5500_Unlock	8	static

@@ -6,6 +6,7 @@
  */
 
 #include "w5500.h"
+#include "cmsis_os2.h"
 #include <string.h>
 
 extern SPI_HandleTypeDef hspi1;
@@ -555,5 +556,515 @@ HAL_StatusTypeDef W5500_Socket0_Receive(uint8_t *data,
     if (result != HAL_OK) return result;
 
     *received_length = read_length;
+    return HAL_OK;
+}
+
+
+/* ============================================================================
+ * SOCKET 1 - TCP SUPPORT
+ *
+ * Socket 0 is kept unchanged for Modbus TCP.
+ * Socket 1 is added for HTTP POST.
+ *
+ * W5500 block select:
+ *   5 = Socket 1 registers
+ *   6 = Socket 1 TX buffer
+ *   7 = Socket 1 RX buffer
+ * ============================================================================ */
+
+#define S1_MR                   0x0000U
+#define S1_CR                   0x0001U
+#define S1_IR                   0x0002U
+#define S1_SR                   0x0003U
+#define S1_PORT                 0x0004U
+#define S1_DIPR                 0x000CU
+#define S1_DPORT                0x0010U
+#define S1_TX_FSR               0x0020U
+#define S1_TX_WR                0x0024U
+#define S1_RX_RSR               0x0026U
+#define S1_RX_RD                0x0028U
+
+#define S1_BLOCK_REG            5U
+#define S1_BLOCK_TX             6U
+#define S1_BLOCK_RX             7U
+
+#define S1_SOCK_CLOSED          0x00U
+#define S1_SOCK_INIT            0x13U
+#define S1_SOCK_ESTABLISHED     0x17U
+#define S1_SOCK_CLOSE_WAIT      0x1CU
+
+#define S1_CMD_OPEN             0x01U
+#define S1_CMD_CONNECT          0x04U
+#define S1_CMD_CLOSE            0x10U
+#define S1_CMD_SEND             0x20U
+#define S1_CMD_RECV             0x40U
+
+#define S1_IR_TIMEOUT           0x08U
+#define S1_IR_SEND_OK           0x10U
+
+#define S1_BUFFER_SIZE          2048U
+#define S1_BUFFER_MASK          0x07FFU
+#define S1_LOCAL_PORT           50001U
+
+static HAL_StatusTypeDef W5500_S1_Transfer(
+    uint16_t address,
+    uint8_t block,
+    uint8_t write,
+    uint8_t *data,
+    uint16_t length)
+{
+    uint8_t header[3];
+    HAL_StatusTypeDef result;
+
+    if ((data == NULL) || (length == 0U))
+        return HAL_ERROR;
+
+    header[0] = (uint8_t)(address >> 8);
+    header[1] = (uint8_t)(address & 0xFFU);
+    header[2] = (uint8_t)((block << 3) |
+                          (write ? 0x04U : 0x00U));
+
+    W5500_Select();
+
+    result = HAL_SPI_Transmit(
+        &hspi1, header, 3U, W5500_SPI_TIMEOUT);
+
+    if (result == HAL_OK)
+    {
+        if (write != 0U)
+        {
+            result = HAL_SPI_Transmit(
+                &hspi1, data, length, W5500_SPI_TIMEOUT);
+        }
+        else
+        {
+            result = HAL_SPI_Receive(
+                &hspi1, data, length, W5500_SPI_TIMEOUT);
+        }
+    }
+
+    W5500_Unselect();
+
+    return result;
+}
+
+static HAL_StatusTypeDef W5500_S1_Read(
+    uint16_t address,
+    uint8_t *data,
+    uint16_t length)
+{
+    return W5500_S1_Transfer(
+        address, S1_BLOCK_REG, 0U, data, length);
+}
+
+static HAL_StatusTypeDef W5500_S1_Write(
+    uint16_t address,
+    const uint8_t *data,
+    uint16_t length)
+{
+    return W5500_S1_Transfer(
+        address, S1_BLOCK_REG, 1U,
+        (uint8_t *)data, length);
+}
+
+static HAL_StatusTypeDef W5500_S1_Read8(
+    uint16_t address,
+    uint8_t *value)
+{
+    if (value == NULL)
+        return HAL_ERROR;
+
+    return W5500_S1_Read(address, value, 1U);
+}
+
+static HAL_StatusTypeDef W5500_S1_Write8(
+    uint16_t address,
+    uint8_t value)
+{
+    return W5500_S1_Write(address, &value, 1U);
+}
+
+static HAL_StatusTypeDef W5500_S1_Read16(
+    uint16_t address,
+    uint16_t *value)
+{
+    uint8_t data[2];
+    HAL_StatusTypeDef result;
+
+    if (value == NULL)
+        return HAL_ERROR;
+
+    result = W5500_S1_Read(address, data, 2U);
+
+    if (result != HAL_OK)
+        return result;
+
+    *value = ((uint16_t)data[0] << 8) | data[1];
+
+    return HAL_OK;
+}
+
+static HAL_StatusTypeDef W5500_S1_Write16(
+    uint16_t address,
+    uint16_t value)
+{
+    uint8_t data[2];
+
+    data[0] = (uint8_t)(value >> 8);
+    data[1] = (uint8_t)value;
+
+    return W5500_S1_Write(address, data, 2U);
+}
+
+static HAL_StatusTypeDef W5500_S1_Command(uint8_t command)
+{
+    uint8_t value;
+    uint32_t start;
+    HAL_StatusTypeDef result;
+
+    result = W5500_S1_Write8(S1_CR, command);
+
+    if (result != HAL_OK)
+        return result;
+
+    start = HAL_GetTick();
+
+    do
+    {
+        result = W5500_S1_Read8(S1_CR, &value);
+
+        if (result != HAL_OK)
+            return result;
+
+        if (value == 0U)
+            return HAL_OK;
+
+    } while ((HAL_GetTick() - start) < 100U);
+
+    return HAL_TIMEOUT;
+}
+
+uint8_t W5500_Socket1_GetStatus(void)
+{
+    uint8_t status = 0U;
+
+    (void)W5500_S1_Read8(S1_SR, &status);
+
+    return status;
+}
+
+void W5500_Socket1_Close(void)
+{
+    (void)W5500_S1_Command(S1_CMD_CLOSE);
+    HAL_Delay(2U);
+}
+
+HAL_StatusTypeDef W5500_Socket1_Connect(
+    const uint8_t server_ip[4],
+    uint16_t server_port)
+{
+    uint8_t status = 0U;
+    uint8_t interrupt = 0U;
+    uint32_t start;
+    HAL_StatusTypeDef result;
+
+    if (server_ip == NULL)
+        return HAL_ERROR;
+
+    W5500_Socket1_Close();
+
+    result = W5500_S1_Write8(S1_IR, 0xFFU);
+    if (result != HAL_OK)
+        return result;
+
+    /* TCP mode */
+    result = W5500_S1_Write8(S1_MR, 0x01U);
+    if (result != HAL_OK)
+        return result;
+
+    /* Local source port */
+    result = W5500_S1_Write16(S1_PORT, S1_LOCAL_PORT);
+    if (result != HAL_OK)
+        return result;
+
+    result = W5500_S1_Command(S1_CMD_OPEN);
+    if (result != HAL_OK)
+        return result;
+
+    start = HAL_GetTick();
+
+    do
+    {
+        result = W5500_S1_Read8(S1_SR, &status);
+        if (result != HAL_OK)
+            return result;
+
+        if (status == S1_SOCK_INIT)
+            break;
+
+    } while ((HAL_GetTick() - start) < 1000U);
+
+    if (status != S1_SOCK_INIT)
+        return HAL_TIMEOUT;
+
+    /* Destination IP */
+    result = W5500_S1_Write(S1_DIPR, server_ip, 4U);
+    if (result != HAL_OK)
+        return result;
+
+    /* Destination port */
+    result = W5500_S1_Write16(S1_DPORT, server_port);
+    if (result != HAL_OK)
+        return result;
+
+    result = W5500_S1_Write8(S1_IR, 0xFFU);
+    if (result != HAL_OK)
+        return result;
+
+    result = W5500_S1_Command(S1_CMD_CONNECT);
+    if (result != HAL_OK)
+        return result;
+
+    start = HAL_GetTick();
+
+    while ((HAL_GetTick() - start) < 5000U)
+    {
+        result = W5500_S1_Read8(S1_SR, &status);
+        if (result != HAL_OK)
+            return result;
+
+        if (status == S1_SOCK_ESTABLISHED)
+            return HAL_OK;
+
+        if ((status == S1_SOCK_CLOSED) ||
+            (status == S1_SOCK_CLOSE_WAIT))
+        {
+            W5500_Socket1_Close();
+            return HAL_ERROR;
+        }
+
+        result = W5500_S1_Read8(S1_IR, &interrupt);
+        if (result != HAL_OK)
+            return result;
+
+        if ((interrupt & S1_IR_TIMEOUT) != 0U)
+        {
+            (void)W5500_S1_Write8(S1_IR, S1_IR_TIMEOUT);
+            W5500_Socket1_Close();
+            return HAL_TIMEOUT;
+        }
+
+        osDelay(1U);
+    }
+
+    W5500_Socket1_Close();
+
+    return HAL_TIMEOUT;
+}
+
+HAL_StatusTypeDef W5500_Socket1_Send(
+    const uint8_t *data,
+    uint16_t length)
+{
+    uint16_t free_size = 0U;
+    uint16_t tx_write = 0U;
+    uint16_t offset;
+    uint16_t first_length;
+    uint8_t status;
+    uint8_t interrupt;
+    uint32_t start;
+    HAL_StatusTypeDef result;
+
+    if ((data == NULL) || (length == 0U) ||
+        (length > S1_BUFFER_SIZE))
+        return HAL_ERROR;
+
+    result = W5500_S1_Read8(S1_SR, &status);
+    if (result != HAL_OK)
+        return result;
+
+    if (status != S1_SOCK_ESTABLISHED)
+        return HAL_ERROR;
+
+    start = HAL_GetTick();
+
+    do
+    {
+        result = W5500_S1_Read16(S1_TX_FSR, &free_size);
+        if (result != HAL_OK)
+            return result;
+
+        if (free_size >= length)
+            break;
+
+        osDelay(1U);
+
+    } while ((HAL_GetTick() - start) < 2000U);
+
+    if (free_size < length)
+        return HAL_TIMEOUT;
+
+    result = W5500_S1_Read16(S1_TX_WR, &tx_write);
+    if (result != HAL_OK)
+        return result;
+
+    offset = tx_write & S1_BUFFER_MASK;
+
+    first_length = (uint16_t)(S1_BUFFER_SIZE - offset);
+
+    if (first_length > length)
+        first_length = length;
+
+    result = W5500_S1_Transfer(
+        offset, S1_BLOCK_TX, 1U,
+        (uint8_t *)data, first_length);
+
+    if (result != HAL_OK)
+        return result;
+
+    if (length > first_length)
+    {
+        result = W5500_S1_Transfer(
+            0U, S1_BLOCK_TX, 1U,
+            (uint8_t *)&data[first_length],
+            (uint16_t)(length - first_length));
+
+        if (result != HAL_OK)
+            return result;
+    }
+
+    tx_write = (uint16_t)(tx_write + length);
+
+    result = W5500_S1_Write16(S1_TX_WR, tx_write);
+    if (result != HAL_OK)
+        return result;
+
+    result = W5500_S1_Write8(
+        S1_IR, S1_IR_SEND_OK | S1_IR_TIMEOUT);
+
+    if (result != HAL_OK)
+        return result;
+
+    result = W5500_S1_Command(S1_CMD_SEND);
+    if (result != HAL_OK)
+        return result;
+
+    start = HAL_GetTick();
+
+    while ((HAL_GetTick() - start) < 3000U)
+    {
+        result = W5500_S1_Read8(S1_IR, &interrupt);
+        if (result != HAL_OK)
+            return result;
+
+        if ((interrupt & S1_IR_SEND_OK) != 0U)
+        {
+            (void)W5500_S1_Write8(S1_IR, S1_IR_SEND_OK);
+            return HAL_OK;
+        }
+
+        if ((interrupt & S1_IR_TIMEOUT) != 0U)
+        {
+            (void)W5500_S1_Write8(S1_IR, S1_IR_TIMEOUT);
+            return HAL_TIMEOUT;
+        }
+
+        osDelay(1U);
+    }
+
+    return HAL_TIMEOUT;
+}
+
+HAL_StatusTypeDef W5500_Socket1_Receive(
+    uint8_t *data,
+    uint16_t max_length,
+    uint16_t *received_length,
+    uint32_t timeout)
+{
+    uint16_t received_size = 0U;
+    uint16_t rx_read = 0U;
+    uint16_t read_length;
+    uint16_t offset;
+    uint16_t first_length;
+    uint8_t status;
+    uint32_t start;
+    HAL_StatusTypeDef result;
+
+    if ((data == NULL) || (received_length == NULL) ||
+        (max_length == 0U))
+        return HAL_ERROR;
+
+    *received_length = 0U;
+
+    start = HAL_GetTick();
+
+    do
+    {
+        result = W5500_S1_Read8(S1_SR, &status);
+        if (result != HAL_OK)
+            return result;
+
+        if ((status != S1_SOCK_ESTABLISHED) &&
+            (status != S1_SOCK_CLOSE_WAIT))
+            return HAL_ERROR;
+
+        result = W5500_S1_Read16(S1_RX_RSR, &received_size);
+        if (result != HAL_OK)
+            return result;
+
+        if (received_size > 0U)
+            break;
+
+        osDelay(1U);
+
+    } while ((HAL_GetTick() - start) < timeout);
+
+    if (received_size == 0U)
+        return HAL_TIMEOUT;
+
+    read_length = (received_size > max_length)
+                    ? max_length : received_size;
+
+    result = W5500_S1_Read16(S1_RX_RD, &rx_read);
+    if (result != HAL_OK)
+        return result;
+
+    offset = rx_read & S1_BUFFER_MASK;
+
+    first_length = (uint16_t)(S1_BUFFER_SIZE - offset);
+
+    if (first_length > read_length)
+        first_length = read_length;
+
+    result = W5500_S1_Transfer(
+        offset, S1_BLOCK_RX, 0U,
+        data, first_length);
+
+    if (result != HAL_OK)
+        return result;
+
+    if (read_length > first_length)
+    {
+        result = W5500_S1_Transfer(
+            0U, S1_BLOCK_RX, 0U,
+            &data[first_length],
+            (uint16_t)(read_length - first_length));
+
+        if (result != HAL_OK)
+            return result;
+    }
+
+    rx_read = (uint16_t)(rx_read + read_length);
+
+    result = W5500_S1_Write16(S1_RX_RD, rx_read);
+    if (result != HAL_OK)
+        return result;
+
+    result = W5500_S1_Command(S1_CMD_RECV);
+    if (result != HAL_OK)
+        return result;
+
+    *received_length = read_length;
+
     return HAL_OK;
 }

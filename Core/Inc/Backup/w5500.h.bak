@@ -57,39 +57,67 @@
 
 /* Socket 0 */
 #define W5500_SOCKET0              0
+
 #define W5500_SOCKET_OK            0
 #define W5500_SOCKET_ERROR         1
 #define W5500_SOCKET_TIMEOUT       2
 #define W5500_SOCKET_CLOSED        3
 
 /* Common register access */
-HAL_StatusTypeDef W5500_ReadRegister(uint16_t address,
-                                     uint8_t *data,
-                                     uint8_t *rx);
+HAL_StatusTypeDef W5500_ReadRegister(
+    uint16_t address,
+    uint8_t *data,
+    uint8_t *rx);
 
-HAL_StatusTypeDef W5500_WriteRegister(uint16_t address,
-                                      uint8_t data);
+HAL_StatusTypeDef W5500_WriteRegister(
+    uint16_t address,
+    uint8_t data);
 
-HAL_StatusTypeDef W5500_ReadVersion(uint8_t *version,
-                                    uint8_t *rx);
+HAL_StatusTypeDef W5500_ReadVersion(
+    uint8_t *version,
+    uint8_t *rx);
 
 /* Network configuration */
-HAL_StatusTypeDef W5500_ConfigureNetwork(uint16_t *failed_address);
+HAL_StatusTypeDef W5500_ConfigureNetwork(
+    uint16_t *failed_address);
 
-/* Socket 0 TCP functions */
-HAL_StatusTypeDef W5500_Socket0_Connect(const uint8_t server_ip[4],
-                                        uint16_t server_port);
+/* Socket 0 TCP functions - existing API */
+HAL_StatusTypeDef W5500_Socket0_Connect(
+    const uint8_t server_ip[4],
+    uint16_t server_port);
 
-HAL_StatusTypeDef W5500_Socket0_Send(const uint8_t *data,
-                                     uint16_t length);
+HAL_StatusTypeDef W5500_Socket0_Send(
+    const uint8_t *data,
+    uint16_t length);
 
-HAL_StatusTypeDef W5500_Socket0_Receive(uint8_t *data,
-                                        uint16_t max_length,
-                                        uint16_t *received_length,
-                                        uint32_t timeout);
+HAL_StatusTypeDef W5500_Socket0_Receive(
+    uint8_t *data,
+    uint16_t max_length,
+    uint16_t *received_length,
+    uint32_t timeout);
 
 void W5500_Socket0_Close(void);
+
 uint8_t W5500_Socket0_GetStatus(void);
+
+/* Socket 1 TCP functions - added for HTTP POST */
+HAL_StatusTypeDef W5500_Socket1_Connect(
+    const uint8_t server_ip[4],
+    uint16_t server_port);
+
+HAL_StatusTypeDef W5500_Socket1_Send(
+    const uint8_t *data,
+    uint16_t length);
+
+HAL_StatusTypeDef W5500_Socket1_Receive(
+    uint8_t *data,
+    uint16_t max_length,
+    uint16_t *received_length,
+    uint32_t timeout);
+
+void W5500_Socket1_Close(void);
+
+uint8_t W5500_Socket1_GetStatus(void);
 
 #endif /* W5500_H */
 

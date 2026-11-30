@@ -1,0 +1,4 @@
+../Core/Src/modbus_tcp_task.c:41:17:NextTransactionID	2
+../Core/Src/modbus_tcp_task.c:58:26:ReceiveExact	4
+../Core/Src/modbus_tcp_task.c:95:26:ModbusTCP_ReadHoldingRegisters	13
+../Core/Src/modbus_tcp_task.c:215:6:ModbusTCPTask	9

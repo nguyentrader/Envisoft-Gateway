@@ -1,0 +1,6 @@
+../Core/Src/http_post_test_task.c:46:16:HTTP_GetMonthNumber	3
+../Core/Src/http_post_test_task.c:64:16:HTTP_DaysInMonth	6
+../Core/Src/http_post_test_task.c:84:13:HTTP_GetTimestamp	4
+../Core/Src/http_post_test_task.c:143:26:HTTP_BuildPayload	9
+../Core/Src/http_post_test_task.c:218:26:HTTP_Upload	9
+../Core/Src/http_post_test_task.c:345:6:HTTP_PostTestTask	6
