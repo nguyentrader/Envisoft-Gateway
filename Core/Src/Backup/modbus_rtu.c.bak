@@ -6,6 +6,7 @@
  */
 
 #include "modbus_rtu.h"
+#include <stdio.h>
 #include <string.h>
 
 #define MODBUS_FC_READ_HOLDING       0x03
@@ -82,6 +83,10 @@ static ModbusRTU_Status RTU_TransmitRequest(
     return MODBUS_RTU_OK;
 }
 
+
+#include <stdio.h>
+#include <stdint.h>
+
 static ModbusRTU_Status RTU_ReceiveBytes(
     UART_HandleTypeDef *huart,
     uint8_t *buffer,
@@ -89,21 +94,43 @@ static ModbusRTU_Status RTU_ReceiveBytes(
     uint32_t timeout)
 {
     if (huart == NULL || buffer == NULL || length == 0)
-    {
         return MODBUS_RTU_ERROR;
+
+    for (uint16_t i = 0; i < length; i++)
+    {
+        buffer[i] = 0xEE;
     }
 
-    if (HAL_UART_Receive(
-            huart,
-            buffer,
-            length,
-            timeout) != HAL_OK)
+    HAL_StatusTypeDef hal_status =
+        HAL_UART_Receive(huart, buffer, length, timeout);
+
+    if (hal_status != HAL_OK)
     {
-        return MODBUS_RTU_TIMEOUT;
+        printf("\r\n[RTU RX FAILED] HAL=%d | Error=0x%08lX"
+               " | Length=%u | SR=0x%04lX\r\n",
+               (int)hal_status,
+               (unsigned long)huart->ErrorCode,
+               length,
+               (unsigned long)huart->Instance->SR);
+
+        printf("[RTU RX DATA] ");
+
+        for (uint16_t i = 0; i < length; i++)
+        {
+            printf("%02X ", buffer[i]);
+        }
+
+        printf("\r\n");
+
+        if (hal_status == HAL_TIMEOUT)
+            return MODBUS_RTU_TIMEOUT;
+
+        return MODBUS_RTU_ERROR;
     }
 
     return MODBUS_RTU_OK;
 }
+
 
 static ModbusRTU_Status RTU_CheckCRC(
     const uint8_t *frame,

@@ -27,8 +27,7 @@
 /* USER CODE BEGIN Includes */
 #include "modbus_tcp_task.h"
 #include "modbus_rtu_task.h"
-#include "w5500_test_task.h"
-#include "http_post_test_task.h"
+#include "htttp_post_task.h"
 #include "gateway_data.h"
 #include "cmsis_os2.h"
 #include <stdio.h>
@@ -109,7 +108,7 @@ void MX_FREERTOS_Init(void) {
 	    const osThreadAttr_t modbus_rtu_attr = {
 	        .name = "ModbusRTU",
 	        .stack_size = 2048,
-	        .priority = osPriorityNormal
+	        .priority = osPriorityAboveNormal
 	    };
 
 	    osThreadId_t modbusRTUHandle =
@@ -132,7 +131,7 @@ void MX_FREERTOS_Init(void) {
 	    };
 
 	    osThreadId_t httpPostHandle =
-	        osThreadNew(HTTP_PostTestTask, NULL, &http_post_attr);
+	        osThreadNew(HTTP_PostTask, NULL, &http_post_attr);
 
 	    if (httpPostHandle == NULL)
 	    {

@@ -15,7 +15,7 @@
 
 /* ================= CONFIGURATION ================= */
 
-#define MODBUS_TCP_SERVER_IP       {192, 168, 10, 1}
+#define MODBUS_TCP_SERVER_IP       {192, 168, 137, 1}
 #define MODBUS_TCP_SERVER_PORT     5020
 
 #define MODBUS_TCP_SLAVE_ID        1

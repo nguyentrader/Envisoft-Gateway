@@ -21,18 +21,27 @@ typedef struct
 
     uint8_t tcp_valid;
     uint8_t rtu_valid;
+
 } GatewayData_t;
 
+/* Shared mutexes */
 extern osMutexId_t GatewayDataMutex;
 extern osMutexId_t GatewayW5500Mutex;
 
+/* Initialization */
 void GatewayData_Init(void);
 
+/* Update data */
 void GatewayData_UpdateTCP(const uint16_t *registers, uint8_t success);
 void GatewayData_UpdateRTU(const uint16_t *registers, uint8_t success);
 
-void GatewayData_GetSnapshot(GatewayData_t *snapshot);
+/* Get a consistent snapshot
+ * Return 1: success
+ * Return 0: failure
+ */
+uint8_t GatewayData_GetSnapshot(GatewayData_t *snapshot);
 
+/* W5500 SPI mutex */
 void GatewayW5500_Lock(void);
 void GatewayW5500_Unlock(void);
 

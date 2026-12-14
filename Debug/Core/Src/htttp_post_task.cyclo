@@ -1,0 +1,8 @@
+../Core/Src/htttp_post_task.c:69:16:HTTP_GetMonthNumber	3
+../Core/Src/htttp_post_task.c:89:16:HTTP_DaysInMonth	8
+../Core/Src/htttp_post_task.c:118:16:HTTP_ParseDigit	5
+../Core/Src/htttp_post_task.c:141:26:HTTP_SyncRTCFromResponse	24
+../Core/Src/htttp_post_task.c:312:26:HTTP_GetTimestamp	29
+../Core/Src/htttp_post_task.c:504:26:HTTP_BuildPayload	13
+../Core/Src/htttp_post_task.c:623:26:HTTP_Upload	12
+../Core/Src/htttp_post_task.c:801:6:HTTP_PostTask	5

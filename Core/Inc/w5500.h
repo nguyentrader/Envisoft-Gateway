@@ -28,10 +28,10 @@
 #define W5500_MAC_4                0x02
 #define W5500_MAC_5                0x03
 
-/* Network configuration */
+/* Network configuration - Windows ICS */
 #define W5500_IP_0                 192
 #define W5500_IP_1                 168
-#define W5500_IP_2                 10
+#define W5500_IP_2                 137
 #define W5500_IP_3                 2
 
 #define W5500_SUBNET_0             255
@@ -39,15 +39,15 @@
 #define W5500_SUBNET_2             255
 #define W5500_SUBNET_3             0
 
-#define W5500_GATEWAY_0            0
-#define W5500_GATEWAY_1            0
-#define W5500_GATEWAY_2            0
-#define W5500_GATEWAY_3            0
+#define W5500_GATEWAY_0            192
+#define W5500_GATEWAY_1            168
+#define W5500_GATEWAY_2            137
+#define W5500_GATEWAY_3            1
 
-#define W5500_DNS_0                0
-#define W5500_DNS_1                0
-#define W5500_DNS_2                0
-#define W5500_DNS_3                0
+#define W5500_DNS_0                192
+#define W5500_DNS_1                168
+#define W5500_DNS_2                137
+#define W5500_DNS_3                1
 
 /* W5500 common register addresses */
 #define W5500_GAR                  0x0001

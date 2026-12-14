@@ -356,12 +356,18 @@ void HTTP_PostTestTask(void *argument)
 
     for (;;)
     {
-        GatewayData_GetSnapshot(&snapshot);
+    	if (!GatewayData_GetSnapshot(&snapshot))
+    	{
+    	    printf("[HTTP] Cannot get gateway data snapshot\r\n");
 
-        if (!snapshot.tcp_valid || !snapshot.rtu_valid)
-        {
-            printf("[HTTP] Warning: some Modbus data is invalid\r\n");
-        }
+    	    osDelay(HTTP_UPLOAD_PERIOD_MS);
+    	    continue;
+    	}
+
+    	if (!snapshot.tcp_valid || !snapshot.rtu_valid)
+    	{
+    	    printf("[HTTP] Warning: some Modbus data is invalid\r\n");
+    	}
 
         if (HTTP_BuildPayload(
                 &snapshot,

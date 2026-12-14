@@ -27,8 +27,7 @@
 /* USER CODE BEGIN Includes */
 #include "modbus_tcp_task.h"
 #include "modbus_rtu_task.h"
-#include "w5500_test_task.h"
-#include "http_post_test_task.h"
+#include "htttp_post_task.h"
 #include "gateway_data.h"
 #include "cmsis_os2.h"
 #include <stdio.h>
@@ -77,20 +76,70 @@ void MX_FREERTOS_Init(void); /* (MISRA C 2004 rule 8.1) */
   */
 void MX_FREERTOS_Init(void) {
   /* USER CODE BEGIN Init */
-	/* Initialize shared gateway data and mutexes */
+	/* ==========================================
+	       INITIALIZE SHARED DATA AND MUTEXES
+	       ========================================== */
+
 	    GatewayData_Init();
 
-	    /* ==================================
-	       MODBUS RTU TASK
-	       ================================== */
+	    /* ==========================================
+	       MODBUS TCP TASK
+	       ========================================== */
 
-	    const osThreadAttr_t modbus_rtu_attr = {
-	        .name = "ModbusRTU",
+	    const osThreadAttr_t modbus_tcp_attr = {
+	        .name = "ModbusTCP",
 	        .stack_size = 2048,
 	        .priority = osPriorityNormal
 	    };
 
-	    osThreadNew(ModbusRTUTask, NULL, &modbus_rtu_attr);
+	    osThreadId_t modbusTCPHandle =
+	        osThreadNew(ModbusTCPTask, NULL, &modbus_tcp_attr);
+
+	    if (modbusTCPHandle == NULL)
+	    {
+	        printf("[ERROR] Cannot create Modbus TCP task!\r\n");
+	        Error_Handler();
+	    }
+
+	    /* ==========================================
+	       MODBUS RTU TASK
+	       ========================================== */
+
+	    const osThreadAttr_t modbus_rtu_attr = {
+	        .name = "ModbusRTU",
+	        .stack_size = 2048,
+	        .priority = osPriorityAboveNormal
+	    };
+
+	    osThreadId_t modbusRTUHandle =
+	        osThreadNew(ModbusRTUTask, NULL, &modbus_rtu_attr);
+
+	    if (modbusRTUHandle == NULL)
+	    {
+	        printf("[ERROR] Cannot create Modbus RTU task!\r\n");
+	        Error_Handler();
+	    }
+
+	    /* ==========================================
+	       HTTP POST TASK
+	       ========================================== */
+
+	    const osThreadAttr_t http_post_attr = {
+	        .name = "HTTPPost",
+	        .stack_size = 3072,
+	        .priority = osPriorityBelowNormal
+	    };
+
+	    osThreadId_t httpPostHandle =
+	        osThreadNew(HTTP_PostTask, NULL, &http_post_attr);
+
+	    if (httpPostHandle == NULL)
+	    {
+	        printf("[ERROR] Cannot create HTTP POST task!\r\n");
+	        Error_Handler();
+	    }
+
+	    printf("[FREERTOS] All gateway tasks created\r\n");
   /* USER CODE END Init */
 
   /* USER CODE BEGIN RTOS_MUTEX */

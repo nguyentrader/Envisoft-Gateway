@@ -57,8 +57,6 @@ void Error_Handler(void);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/
-#define LED_C13_Pin GPIO_PIN_13
-#define LED_C13_GPIO_Port GPIOC
 #define SD_MISO_Pin GPIO_PIN_2
 #define SD_MISO_GPIO_Port GPIOC
 #define SD_MOSI_Pin GPIO_PIN_3

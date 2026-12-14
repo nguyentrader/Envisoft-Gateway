@@ -1,0 +1,7 @@
+../Core/Src/rtc_user.c:14:16:RTC_User_IsLeapYear	16	static
+../Core/Src/rtc_user.c:20:16:RTC_User_DaysInMonth	16	static
+../Core/Src/rtc_user.c:44:16:RTC_User_CalculateWeekday	24	static
+../Core/Src/rtc_user.c:77:6:RTC_User_Init	16	static
+../Core/Src/rtc_user.c:83:9:RTC_User_IsValid	8	static
+../Core/Src/rtc_user.c:91:19:RTC_User_SetDateTime	48	static
+../Core/Src/rtc_user.c:170:19:RTC_User_GetDateTime	40	static
