@@ -72,11 +72,21 @@ static const uint8_t SERVER_IP[4]   = {192, 168, 137, 1};
 #define ENVISOFT_MIN_LEN        90U
 #define ENVISOFT_MAX_LEN        256U
 
+/* Modbus RTU RS485 tren USART2 (PA2=TX, PA3=RX, tu dong dao chieu) */
+#define RTU_TX_PIN              PA2
+#define RTU_RX_PIN              PA3
+#define RTU_BAUDRATE            9600UL
+#define RTU_SLAVE_ID            1U
+#define RTU_START_ADDR          0U
+#define RTU_REG_QTY             3U
+
 #define AUTO_CYCLE_PERIOD_MS    10000UL
 #define DEBUG_BAUDRATE          115200UL
 
 /* Bus SPI1 rieng biet hoan toan cho W5500 (khong dung chung voi SD.h tren SPI2) */
 SPIClass SPI_W5500(W5500_MOSI_PIN, W5500_MISO_PIN, W5500_SCK_PIN);
+/* UART2 rieng biet cho Modbus RTU RS485 (RX=PA3, TX=PA2) */
+Uart RS485Serial(RTU_RX_PIN, RTU_TX_PIN);
 
 /* =========================================================================
  * 2. CAU TRUC DU LIEU & TRANG THAI HE THONG
@@ -742,17 +752,100 @@ static void SDQueue_FlushToServer(uint8_t max_per_cycle)
 }
 
 /* =========================================================================
- * 7. CHU KY VAN HANH LIVE: DOC TCP -> UPLOAD HTTP -> STORE / FORWARD SD
+ * 6B. DRIVER MODBUS RTU MASTER TREN USART2 (PA2=TX, PA3=RX, 9600 8N1)
+ * ========================================================================= */
+static uint16_t ModbusRTU_CRC16(const uint8_t *buf, uint16_t len)
+{
+    uint16_t crc = 0xFFFFU;
+    for (uint16_t pos = 0; pos < len; pos++)
+    {
+        crc ^= (uint16_t)buf[pos];
+        for (int i = 0; i < 8; i++)
+        {
+            if (crc & 0x0001U) crc = (uint16_t)((crc >> 1) ^ 0xA001U);
+            else               crc >>= 1;
+        }
+    }
+    return crc;
+}
+
+static bool ModbusRTU_Read3Regs(uint16_t out_regs[3])
+{
+    uint8_t req[8];
+    req[0] = RTU_SLAVE_ID;
+    req[1] = 0x03U; /* Function Code 03: Read Holding Registers */
+    req[2] = (uint8_t)(RTU_START_ADDR >> 8);
+    req[3] = (uint8_t)(RTU_START_ADDR & 0xFFU);
+    req[4] = (uint8_t)(RTU_REG_QTY >> 8);
+    req[5] = (uint8_t)(RTU_REG_QTY & 0xFFU);
+    uint16_t crc = ModbusRTU_CRC16(req, 6);
+    req[6] = (uint8_t)(crc & 0xFFU);
+    req[7] = (uint8_t)(crc >> 8);
+
+    const uint8_t expected_len = 5U + (uint8_t)(RTU_REG_QTY * 2U); /* 11 bytes */
+
+    for (int attempt = 0; attempt < 2; attempt++)
+    {
+        while (RS485Serial.available()) { (void)RS485Serial.read(); }
+
+        RS485Serial.write(req, sizeof(req));
+        RS485Serial.flush();
+
+        uint8_t rx[32];
+        uint8_t idx = 0;
+        uint32_t t0 = millis();
+        uint32_t last_rx = t0;
+
+        while ((millis() - t0) < 400UL)
+        {
+            while (RS485Serial.available() && idx < sizeof(rx))
+            {
+                rx[idx++] = (uint8_t)RS485Serial.read();
+                last_rx = millis();
+            }
+            if (idx >= expected_len && (millis() - last_rx) >= 10UL)
+            {
+                break;
+            }
+            delay(2);
+        }
+
+        /* Tim frame hop le [ID=1, FC=03, ByteCount=6, ..., CRCLo, CRCHi] */
+        for (uint8_t start = 0; (uint8_t)(start + expected_len) <= idx; start++)
+        {
+            if (rx[start] == RTU_SLAVE_ID &&
+                rx[start + 1] == 0x03U &&
+                rx[start + 2] == (uint8_t)(RTU_REG_QTY * 2U))
+            {
+                uint16_t calc = ModbusRTU_CRC16(&rx[start], expected_len - 2U);
+                uint16_t recv = (uint16_t)rx[start + expected_len - 2U] |
+                                ((uint16_t)rx[start + expected_len - 1U] << 8);
+                if (calc == recv)
+                {
+                    out_regs[0] = (uint16_t)(((uint16_t)rx[start + 3] << 8) | rx[start + 4]);
+                    out_regs[1] = (uint16_t)(((uint16_t)rx[start + 5] << 8) | rx[start + 6]);
+                    out_regs[2] = (uint16_t)(((uint16_t)rx[start + 7] << 8) | rx[start + 8]);
+                    return true;
+                }
+            }
+        }
+        delay(20);
+    }
+    return false;
+}
+
+/* =========================================================================
+ * 7. CHU KY VAN HANH LIVE: DOC TCP + RTU -> UPLOAD HTTP -> STORE / FORWARD SD
  * ========================================================================= */
 static void RunLiveGatewayCycle(void)
 {
     GatewayData_t data;
     data.tcp_registers[0] = 0; data.tcp_registers[1] = 0; data.tcp_registers[2] = 0;
-    data.rtu_registers[0] = 2500; data.rtu_registers[1] = 720; data.rtu_registers[2] = 1200;
-    data.rtu_valid = 1; /* RTU mac dinh hop le khi khong cam USB-RS485 */
+    data.rtu_registers[0] = 0; data.rtu_registers[1] = 0; data.rtu_registers[2] = 0;
 
     bool link = W5500_IsLinkUp();
     data.tcp_valid = (link && ModbusTCP_Read3Regs(data.tcp_registers)) ? 1 : 0;
+    data.rtu_valid = ModbusRTU_Read3Regs(data.rtu_registers) ? 1 : 0;
 
     char ts[24], fname[48];
     Clock_GetNow(ts, sizeof(ts), fname, sizeof(fname));
@@ -767,11 +860,22 @@ static void RunLiveGatewayCycle(void)
     {
         Serial.print("["); Serial.print(data.tcp_registers[0]);
         Serial.print(","); Serial.print(data.tcp_registers[1]);
-        Serial.print(","); Serial.print(data.tcp_registers[2]); Serial.println("]");
+        Serial.print(","); Serial.print(data.tcp_registers[2]); Serial.print("]");
     }
     else
     {
-        Serial.println("OFFLINE (status=02)");
+        Serial.print("OFFLINE(02)");
+    }
+    Serial.print(" | RTU=");
+    if (data.rtu_valid)
+    {
+        Serial.print("["); Serial.print(data.rtu_registers[0]);
+        Serial.print(","); Serial.print(data.rtu_registers[1]);
+        Serial.print(","); Serial.print(data.rtu_registers[2]); Serial.println("]");
+    }
+    else
+    {
+        Serial.println("OFFLINE(02)");
     }
 
     if (link && HTTP_UploadPayload(g_payload, fname))
@@ -796,17 +900,18 @@ static void RunLiveGatewayCycle(void)
 
 static void PrintStatus(void)
 {
-    Serial.println("\r\n================ TRANG THAI v3.0 UNIFIED ================");
+    Serial.println("\r\n================ TRANG THAI v3.1 FULL (TCP+RTU+SD) ================");
     Serial.print("W5500 (SPI1): "); Serial.print(g_w5500_ready ? "OK" : "FAIL");
     Serial.print(" | PHY Link: "); Serial.println(W5500_IsLinkUp() ? "UP (Co cap LAN)" : "DOWN (Rut cap LAN)");
     Serial.print("microSD V474 (SPI2): "); Serial.print(g_sd_ready ? "OK" : "FAIL");
     Serial.print(" | Pending in /QUEUE: "); Serial.println((g_queue_tail > g_queue_head) ? (g_queue_tail - g_queue_head) : 0);
+    Serial.println("Modbus RTU (USART2): PA2(TX)/PA3(RX) @ 9600 8N1 | SlaveID=1");
     Serial.print("Thong ke: HTTP_OK="); Serial.print(g_http_ok_count);
     Serial.print(" | SD_Stored="); Serial.print(g_sd_stored_count);
     Serial.print(" | SD_Forwarded="); Serial.print(g_sd_forwarded_count);
     Serial.print(" | Auto10s="); Serial.println(g_auto_mode ? "ON" : "OFF");
-    Serial.println("Lenh: [u] Chay ngay | [f] Day bu SD | [n] Kiem tra W5500 | [m] Bat/Tat Auto | [r] Recover SD | [i] Info");
-    Serial.println("=========================================================");
+    Serial.println("Lenh: [u] Chay ngay | [k] Test RTU | [f] Day bu SD | [n] W5500 | [m] Auto | [r] Recover SD | [i] Info");
+    Serial.println("===================================================================");
 }
 
 void setup()
@@ -816,8 +921,12 @@ void setup()
     while (!Serial && (millis() - t0 < 3000)) { ; }
 
     Serial.println("\r\n\r\n========================================================");
-    Serial.println("  ENVISOFT GATEWAY v3.0 UNIFIED (W5500 SPI1 + SD SPI2)  ");
+    Serial.println("  ENVISOFT GATEWAY v3.1 FULL (W5500 + SD + MODBUS RTU)  ");
     Serial.println("========================================================");
+
+    /* 0. Khoi tao Modbus RTU Master tren USART2 (PA2=TX, PA3=RX, 9600 8N1) */
+    RS485Serial.begin(RTU_BAUDRATE);
+    Serial.println("[RTU] USART2 INIT OK (PA2=TX, PA3=RX, 9600 8N1, SlaveID=1)");
 
     /* 1. Khoi tao microSD V474 tren SPI2 TRUOC (B10/B14/B15, CS=B12)
      *    de global SPI chuyen han sang SPI2, khong anh huong SPI1 cua W5500 */
@@ -847,6 +956,21 @@ void loop()
     {
         char cmd = (char)Serial.read();
         if      (cmd == 'u' || cmd == 'U') { RunLiveGatewayCycle(); g_last_cycle_ms = millis(); }
+        else if (cmd == 'k' || cmd == 'K')
+        {
+            uint16_t regs[3] = {0, 0, 0};
+            if (ModbusRTU_Read3Regs(regs))
+            {
+                Serial.print("[RTU] READ PASS -> [");
+                Serial.print(regs[0]); Serial.print(",");
+                Serial.print(regs[1]); Serial.print(",");
+                Serial.print(regs[2]); Serial.println("]");
+            }
+            else
+            {
+                Serial.println("[RTU] READ TIMEOUT/FAIL (Kiem tra PA2/PA3, A/B, 9600 8N1, SlaveID=1)");
+            }
+        }
         else if (cmd == 'f' || cmd == 'F') { SDQueue_FlushToServer(20); }
         else if (cmd == 'm' || cmd == 'M') { g_auto_mode = !g_auto_mode; PrintStatus(); }
         else if (cmd == 'n' || cmd == 'N') { W5500_Init(); PrintStatus(); }

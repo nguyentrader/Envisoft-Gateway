@@ -12,26 +12,41 @@ Giao dien giam sat & may chu kiem thu da luong cho Envisoft-Gateway (Nhom N08)
 ---------------------------------------------------------------------------
 """
 
+import math
 import os
 import queue
+import random
 import socket
 import struct
 import threading
+import time
 import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import tkinter as tk
 from tkinter import ttk, messagebox
+
+try:
+    import serial
+    import serial.tools.list_ports
+    HAS_PYSERIAL = True
+except ImportError:
+    HAS_PYSERIAL = False
 
 UPLOAD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "uploads")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 MODBUS_TCP_PORT = 5020
 HTTP_PORT = 8080
+RTU_BAUDRATE = 9600
+RTU_SLAVE_ID = 1
 
 # Shared runtime state
 state_lock = threading.Lock()
 tcp_registers = [2300, 150, 500]
+rtu_registers = [2500, 720, 1200]
 http_accepting = True
+rtu_stop_event = threading.Event()
+rtu_thread = None
 stats = {
     "total_files": 0,
     "queued_forwarded": 0,
@@ -103,6 +118,77 @@ def modbus_tcp_server_thread():
             threading.Thread(target=handle_modbus_client, args=(conn, addr), daemon=True).start()
         except Exception:
             break
+
+
+# =========================================================================
+# 1B. MODBUS RTU SLAVE SERVER (USB-TO-RS485, 9600 8N1, SLAVE ID = 1)
+# =========================================================================
+def modbus_rtu_crc16(data: bytes) -> int:
+    crc = 0xFFFF
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            if crc & 0x0001:
+                crc = (crc >> 1) ^ 0xA001
+            else:
+                crc >>= 1
+    return crc
+
+
+def modbus_rtu_slave_loop(com_port: str):
+    try:
+        ser = serial.Serial(com_port, RTU_BAUDRATE, timeout=0.05)
+        log_event("MODBUS-RTU", f"Da mo USB-RS485 {com_port} @ {RTU_BAUDRATE} 8N1 (Slave ID={RTU_SLAVE_ID})")
+    except Exception as e:
+        log_event("ERROR", f"Khong mo duoc cong RTU {com_port}: {e}")
+        return
+
+    buf = bytearray()
+    last_rx = time.monotonic()
+    try:
+        while not rtu_stop_event.is_set():
+            chunk = ser.read(64)
+            now = time.monotonic()
+            if chunk:
+                if (now - last_rx) > 0.05:
+                    buf.clear()
+                buf.extend(chunk)
+                last_rx = now
+
+            if len(buf) >= 8:
+                # Tim frame 8 byte FC03 hop le
+                matched = False
+                for i in range(len(buf) - 7):
+                    frame = bytes(buf[i:i + 8])
+                    if frame[0] == RTU_SLAVE_ID and frame[1] == 3:
+                        calc = modbus_rtu_crc16(frame[:6])
+                        recv = frame[6] | (frame[7] << 8)
+                        if calc == recv:
+                            start_addr, qty = struct.unpack(">HH", frame[2:6])
+                            if 1 <= qty <= 10:
+                                with state_lock:
+                                    regs = list(rtu_registers)
+                                out_regs = [regs[start_addr + k] if 0 <= (start_addr + k) < len(regs) else 0 for k in range(qty)]
+                                pdu = struct.pack(">BBB", RTU_SLAVE_ID, 3, qty * 2) + b"".join(struct.pack(">H", v & 0xFFFF) for v in out_regs)
+                                c = modbus_rtu_crc16(pdu)
+                                resp = pdu + struct.pack("<H", c)
+                                ser.write(resp)
+                                ser.flush()
+                                log_event("MODBUS-RTU", f"STM32 doc FC03 qua {com_port} -> {out_regs}")
+                                ui_events.put(("refresh", None))
+                            del buf[:i + 8]
+                            matched = True
+                            break
+                if not matched and len(buf) > 32:
+                    buf.clear()
+    except Exception as e:
+        log_event("ERROR", f"Loi luong Modbus RTU ({com_port}): {e}")
+    finally:
+        try:
+            ser.close()
+        except Exception:
+            pass
+        log_event("MODBUS-RTU", f"Da dong cong USB-RS485 {com_port}")
 
 
 # =========================================================================
@@ -224,14 +310,14 @@ class EnvisoftMonitorApp:
         mid.pack(fill=tk.BOTH, expand=False, padx=14, pady=4)
 
         left_box = tk.LabelFrame(
-            mid, text=" Gia tri Thanh ghi & Cam bien (Chinh LIVE Modbus TCP :5020) ",
+            mid, text=" Gia tri Thanh ghi & Cam bien (Modbus TCP :5020 & Modbus RTU RS485) ",
             bg="white", fg="#006B4E", font=("Arial", 10, "bold"), padx=10, pady=8
         )
         left_box.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 8))
 
         # Live Modbus TCP Register Editor
         edit_row = tk.Frame(left_box, bg="white")
-        edit_row.pack(fill=tk.X, pady=(0, 8))
+        edit_row.pack(fill=tk.X, pady=(0, 6))
         self.reg_vars = [tk.StringVar(value=str(v)) for v in tcp_registers]
         for idx, lbl in enumerate(["TCP_REG0:", "TCP_REG1:", "TCP_REG2:"]):
             tk.Label(edit_row, text=lbl, bg="white", font=("Arial", 9, "bold")).pack(side=tk.LEFT, padx=(0, 3))
@@ -241,6 +327,41 @@ class EnvisoftMonitorApp:
             font=("Arial", 9, "bold"), relief=tk.FLAT, padx=10, cursor="hand2",
             command=self.apply_tcp_regs
         ).pack(side=tk.LEFT)
+
+        # Live Modbus RTU Register Editor + COM Port selector
+        rtu_row = tk.Frame(left_box, bg="white")
+        rtu_row.pack(fill=tk.X, pady=(0, 8))
+        self.rtu_vars = [tk.StringVar(value=str(v)) for v in rtu_registers]
+        for idx, lbl in enumerate(["RTU_REG0:", "RTU_REG1:", "RTU_REG2:"]):
+            tk.Label(rtu_row, text=lbl, bg="white", font=("Arial", 9, "bold")).pack(side=tk.LEFT, padx=(0, 3))
+            tk.Entry(rtu_row, textvariable=self.rtu_vars[idx], width=7, font=("Consolas", 10)).pack(side=tk.LEFT, padx=(0, 8))
+        tk.Button(
+            rtu_row, text="Cap nhat RTU", bg="#1E4E79", fg="white",
+            font=("Arial", 9, "bold"), relief=tk.FLAT, padx=10, cursor="hand2",
+            command=self.apply_rtu_regs
+        ).pack(side=tk.LEFT)
+
+        com_row = tk.Frame(left_box, bg="white")
+        com_row.pack(fill=tk.X, pady=(0, 8))
+        tk.Label(com_row, text="USB-RS485 COM:", bg="white", font=("Arial", 9, "bold")).pack(side=tk.LEFT, padx=(0, 4))
+        self.rtu_com_var = tk.StringVar(value="")
+        self.rtu_com_combo = ttk.Combobox(com_row, textvariable=self.rtu_com_var, width=12, state="readonly")
+        self.rtu_com_combo.pack(side=tk.LEFT, padx=(0, 6))
+        tk.Button(com_row, text="Quet COM", bg="#64748B", fg="white", font=("Arial", 8, "bold"),
+                  relief=tk.FLAT, padx=8, cursor="hand2", command=self.refresh_com_ports).pack(side=tk.LEFT, padx=(0, 6))
+        self.rtu_btn = tk.Button(com_row, text="Bat RTU Slave", bg="#009E5A", fg="white", font=("Arial", 8, "bold"),
+                                 relief=tk.FLAT, padx=10, cursor="hand2", command=self.toggle_rtu_slave)
+        self.rtu_btn.pack(side=tk.LEFT, padx=(0, 8))
+
+        self.auto_sim_running = False
+        self.sim_step = 0
+        self.sim_btn = tk.Button(com_row, text="Bat Auto Sim (TCP+RTU)", bg="#7C3AED", fg="white",
+                                 font=("Arial", 8, "bold"), relief=tk.FLAT, padx=10, cursor="hand2",
+                                 command=self.toggle_auto_sim)
+        self.sim_btn.pack(side=tk.LEFT, padx=(0, 6))
+        tk.Button(com_row, text="Random", bg="#D97706", fg="white", font=("Arial", 8, "bold"),
+                  relief=tk.FLAT, padx=8, cursor="hand2", command=self.randomize_once).pack(side=tk.LEFT)
+        self.refresh_com_ports()
 
         cols = ("param", "value", "status")
         self.tree = ttk.Treeview(left_box, columns=cols, show="headings", height=6)
@@ -272,7 +393,7 @@ class EnvisoftMonitorApp:
 
         # Bottom: Live Event Log
         log_box = tk.LabelFrame(
-            root, text=" Nhat ky van hanh thoi gian thuc (Modbus TCP :5020 | HTTP POST :8080 | SD Forward) ",
+            root, text=" Nhat ky van hanh thoi gian thuc (Modbus TCP :5020 | Modbus RTU | HTTP POST :8080 | SD Forward) ",
             bg="white", fg="#006B4E", font=("Arial", 10, "bold"), padx=10, pady=6
         )
         log_box.pack(fill=tk.BOTH, expand=True, padx=14, pady=(6, 12))
@@ -316,6 +437,91 @@ class EnvisoftMonitorApp:
         with state_lock:
             tcp_registers[:] = vals
         log_event("CONTROL", f"Da cap nhat thanh ghi Modbus TCP thanh {vals}")
+
+    def apply_rtu_regs(self):
+        try:
+            vals = [max(0, min(65535, int(v.get().strip()))) for v in self.rtu_vars]
+        except ValueError:
+            messagebox.showerror("Loi gia tri", "Vui long nhap so nguyen 0..65535 cho thanh ghi Modbus RTU.")
+            return
+        with state_lock:
+            rtu_registers[:] = vals
+        log_event("CONTROL", f"Da cap nhat thanh ghi Modbus RTU thanh {vals}")
+
+    def refresh_com_ports(self):
+        if not HAS_PYSERIAL:
+            self.rtu_com_combo["values"] = []
+            return
+        ports = [p.device for p in serial.tools.list_ports.comports()]
+        self.rtu_com_combo["values"] = ports
+        if ports and self.rtu_com_var.get() not in ports:
+            self.rtu_com_var.set(ports[0])
+
+    def toggle_rtu_slave(self):
+        global rtu_thread
+        if not HAS_PYSERIAL:
+            messagebox.showwarning("Thieu pyserial", "Vui long cai pyserial de chay Modbus RTU:\n  pip install pyserial")
+            return
+        if rtu_thread is not None and rtu_thread.is_alive():
+            rtu_stop_event.set()
+            rtu_thread.join(timeout=1.0)
+            rtu_thread = None
+            self.rtu_btn.config(text="Bat RTU Slave", bg="#009E5A")
+            return
+        com = self.rtu_com_var.get().strip()
+        if not com:
+            self.refresh_com_ports()
+            com = self.rtu_com_var.get().strip()
+        if not com:
+            messagebox.showwarning("Chua thay cong COM", "Khong tim thay cong USB-RS485 nao. Hay cam USB-RS485 roi bam Quet COM.")
+            return
+        rtu_stop_event.clear()
+        rtu_thread = threading.Thread(target=modbus_rtu_slave_loop, args=(com,), daemon=True)
+        rtu_thread.start()
+        self.rtu_btn.config(text="Tat RTU Slave", bg="#C0392B")
+
+    def _set_simulated_values(self, new_tcp, new_rtu):
+        with state_lock:
+            tcp_registers[:] = new_tcp
+            rtu_registers[:] = new_rtu
+        for i, val in enumerate(new_tcp):
+            self.reg_vars[i].set(str(val))
+        for i, val in enumerate(new_rtu):
+            self.rtu_vars[i].set(str(val))
+
+    def randomize_once(self):
+        new_tcp = [random.randint(2100, 2600), random.randint(100, 350), random.randint(400, 850)]
+        new_rtu = [random.randint(2400, 3200), random.randint(650, 850), random.randint(900, 1500)]
+        self._set_simulated_values(new_tcp, new_rtu)
+        log_event("SIMULATOR", f"Phat ngau nhien -> TCP={new_tcp} | RTU={new_rtu}")
+
+    def toggle_auto_sim(self):
+        self.auto_sim_running = not self.auto_sim_running
+        if self.auto_sim_running:
+            self.sim_btn.config(text="Tat Auto Sim", bg="#C0392B")
+            log_event("SIMULATOR", "DA BAT phat du lieu gia lap LIVE cho ca Modbus TCP & RTU (cap nhat moi 2s)")
+            self._tick_auto_sim()
+        else:
+            self.sim_btn.config(text="Bat Auto Sim (TCP+RTU)", bg="#7C3AED")
+            log_event("SIMULATOR", "Da tat phat du lieu gia lap tu dong")
+
+    def _tick_auto_sim(self):
+        if not self.auto_sim_running:
+            return
+        self.sim_step += 1
+        phase = self.sim_step * 0.35
+        new_tcp = [
+            int(2300 + 180 * math.sin(phase) + random.randint(-15, 15)),
+            int(180 + 45 * math.cos(phase * 0.8) + random.randint(-5, 5)),
+            int(520 + 90 * math.sin(phase * 0.5) + random.randint(-10, 10)),
+        ]
+        new_rtu = [
+            int(2750 + 220 * math.cos(phase * 0.7) + random.randint(-20, 20)),
+            int(720 + 60 * math.sin(phase * 1.1) + random.randint(-8, 8)),
+            int(1200 + 150 * math.cos(phase * 0.4) + random.randint(-15, 15)),
+        ]
+        self._set_simulated_values(new_tcp, new_rtu)
+        self.root.after(2000, self._tick_auto_sim)
 
     def refresh_ui(self):
         with state_lock:

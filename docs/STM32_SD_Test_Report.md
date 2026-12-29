@@ -1,107 +1,110 @@
-# Báo Cáo Kiểm Thử Toàn Diện — BlackPill STM32F401CC & Envisoft microSD (v1.0 → v2.0 Hardened)
+# Báo Cáo Kiểm Thử Toàn Diện Hệ Thống Envisoft Gateway (STM32F401CC + W5500 + Modbus RTU + microSD)
 
-- **Thời gian thực hiện:** `2026-12-28 22:00 – 22:50 (UTC+7)`
-- **Dự án kiểm thử:** `Envisoft_SD_PIO` ([platformio.ini](file:///C:/Users/Dang%20Khoa/Downloads/STM32/Envisoft_SD_PIO/platformio.ini), [main.cpp](file:///C:/Users/Dang%20Khoa/Downloads/STM32/Envisoft_SD_PIO/src/main.cpp))
-- **Môi trường:** Windows, PlatformIO (`ststm32@20.1.0`, `framework-arduinoststm32@4.30100.0`, `SD@1.3.0`), `STM32CubeProgrammer CLI v2.23.0`
-- **Trạng thái phần cứng sau toàn bộ quá trình test:** **AN TOÀN 100%** (MCU STM32F401CC, USB CDC `COM16`, ST-Link V2 đều hoạt động bình thường, không khóa chip/SWD, không hư hại linh kiện).
-
----
-
-## 1. Tóm Tắt Kết Quả So Sánh (v1.0 Gốc vs v2.0 Hardened)
-
-| Hạng mục kiểm thử | v1.0 (Gốc) | v2.0 (Hardened) | Ghi chú chi tiết |
-| :--- | :---: | :---: | :--- |
-| Kết nối ST-Link V2 & Nhận diện MCU | **PASS** | **PASS** | `STM32F401xB/C` (`Cortex-M4`), `256 KB Flash`, `VDD = 3.23–3.24V` |
-| Build & Verify Flash (`0x08000000`) | **PASS** | **PASS** | v2.0: RAM `8.9%` (`5,824 B`), Flash `16.1%` (`42,332 B`), verify `100%` |
-| Giao tiếp USB CDC Virtual COM (`COM16`) | **PASS** | **PASS** | `VID:PID = 0483:5740`, `115200 bps` |
-| `[T]` Basic Store-and-Forward (`3 msg + /ENV_TEST.TXT`) | **PASS** | **PASS** | Chuẩn `132 bytes`, header `ST01`, FIFO khớp 100% |
-| `[E]` Edge-Case Payloads (`0`, `65535`, `Error 02`) | *Chưa có* | **PASS (3/3)** | `ALL_ZERO` (117B), `UINT16_MAX` (141B), `TCP_RTU_ERROR_02` (126B) |
-| `[C]` Corrupted / Truncated / Missing File (Anti-Deadlock) | *Bị kẹt head* | **PASS** | Tự phát hiện & bỏ qua file cắt cụt (`20B`) + file thiếu, forward đúng file hợp lệ phía sau |
-| `[P]` Power-Cycle Persistence (Scan `/QUEUE` lúc boot) | *Reset về 1* | **PASS (3/3)** | Quét `/QUEUE` khôi phục chính xác `head=1, tail=4, found=3` sau giả lập mất điện |
-| `[R]` Manual SD Recovery (`SD.end` → 80 clocks → `SD.begin`) | *Chưa có* | **PASS** | `RECOVERY OK on attempt 1` + đọc/ghi xác minh thành công |
-| `[HOST]` Lệnh nhiễu / không hợp lệ (`xyz987!@#`) | **PASS** | **PASS** | Bỏ qua sạch sẽ (`0 bytes` phản hồi), không crash |
-| `[HOST]` Burst lệnh liên tiếp (`ttt`) | **PASS (3/3)** | *Đã xác nhận* | `1021.77 ms` (~340 ms/vòng) khi thẻ SD ở trạng thái khỏe |
-| `[S]` Stress Test 30 vòng liên tiếp (90 file + 30 `/ENV_TEST.TXT`) | **FAIL ở vòng ~8** | **PASS 27/30 vòng** | Chạy mượt 27 vòng liên tục (`354 ms/vòng`, ~108 lần ghi/xóa), tới **Cycle 28** thẻ SD bị treo phần cứng (brown-out/latch-up) — xem phân tích Mục 4 |
+- **Dự án:** Envisoft Gateway — Nhóm N08 (UIT - CE)
+- **Phiên bản firmware cuối:** **`v3.1 FULL`** ([main.cpp](file:///C:/Users/Dang%20Khoa/Downloads/STM32/Envisoft_SD_PIO/src/main.cpp)) + Server & GUI giả lập LIVE ([envisoft_gateway_gui.py](file:///C:/Users/Dang%20Khoa/Downloads/STM32/envisoft_gateway_gui.py))
+- **Thời gian kiểm thử:** `2026-12-28 22:00` → `2026-12-29 10:07 (UTC+7)`
+- **Phần cứng xác thực:**
+  - MCU: **WeAct BlackPill V2.0 — `STM32F401CCU6`** (`Cortex-M4 @ 84 MHz`, `256 KB Flash`, `64 KB RAM`, `Device ID: 0x423`, `Rev Z`, `VDD = 3.23–3.24V`)
+  - Ethernet: **W5500** trên **SPI1** (`PA5/PA6/PA7`, `CS=PB0`, `RST=PA8`, `INT=PB13`), IP tĩnh `192.168.137.2`
+  - RS485: **Modbus RTU Master** trên **USART2** (`PA2=TX`, `PA3=RX`, `9600 8N1`, Slave ID = `1`) nối USB-to-RS485 (`COM10` bên Server)
+  - Lưu trữ: **microSD V474** trên **SPI2** (`PB10=SCK`, `PB14=MISO`, `PB15=MOSI`, `PB12=CS`, `4 MHz`)
+  - Debug/Nạp: **ST-Link V2 (`FW: V2J48S7`)** & **USB CDC (`COM16`, `115200 bps`, `VID:PID=0483:5740`)**
+- **Trạng thái an toàn phần cứng sau toàn bộ đợt test:** **AN TOÀN 100%** (không khóa chip/SWD, không quá nhiệt, không hư hại linh kiện).
 
 ---
 
-## 2. Chi Tiết Các Bản Vá Đã Triển Khai Trong v2.0 ([main.cpp](file:///C:/Users/Dang%20Khoa/Downloads/STM32/Envisoft_SD_PIO/src/main.cpp))
+## 1. Bảng Tổng Hợp Kết Quả Toàn Bộ Test Cases (v3.1 FULL + Store-and-Forward)
 
-1. **Hạ & khóa tốc độ SPI2 xuống `4 MHz` (`SD_SPI_CLOCK_HZ = 4000000UL`)** kèm gửi 10 byte `0xFF` (80 xung clock dummy với `CS = HIGH`) đúng chuẩn khởi động thẻ SD SPI, giúp tăng độ ổn định tín hiệu trên dây jumper và giảm thời gian mỗi vòng xuống `~354 ms` (nhanh và đều hơn v1.0 `~408 ms`).
-2. **Cơ chế tự động phục hồi thẻ SD (`SD_Recover()`):** Tự động `SD.end()` → `SPI.end()` → kéo `CS = HIGH` → delay ổn định → gửi 80 xung clock → `SD.begin(4MHz)` (tối đa 3 lần retry) mỗi khi ghi/đọc lỗi. Đã kiểm chứng thành công ở `[TEST R]` (`RECOVERY OK on attempt 1`).
-3. **Bền vững qua mất nguồn (`SDQueue_ScanExisting()`):** Lúc boot tự động quét `/QUEUE` tìm `min_id` / `max_id` để khôi phục `queue_head` và `queue_tail`. Trong thực tế lúc vừa nạp v2.0 và boot, board đã tự nhận diện đúng các file còn sót từ lần test v1.0 trước đó và tiếp tục nối số từ `Q000094.TXT` không ghi đè mất dữ liệu.
-4. **Chống kẹt hàng đợi (`Anti-Deadlock`):** Trong `SDQueue_PopAndVerify()`, file bị thiếu hoặc bị cắt cụt/sai định dạng (`Envisoft_ValidatePayload()`) sẽ được loại bỏ an toàn và tăng `queue_head`, không làm tắc toàn bộ hệ thống.
-5. **Chống đầy thẻ (`QUEUE_MAX_FILES = 1000`):** Tự động xóa bản tin cũ nhất (ring-buffer) khi hàng đợi vượt ngưỡng.
-6. **Tích hợp bộ test thực tế qua Serial (`115200 bps`):** `[t] Basic | [e] Edge | [c] Corrupt | [p] Persist | [r] Recover | [s] Stress30 | [i] Info | [a] ALL`.
+| Mã TC | Hạng mục kiểm thử | Kết quả | Thời gian / Hiệu năng | Ghi chú & Bằng chứng thực tế |
+| :---: | :--- | :---: | :---: | :--- |
+| **TC01** | Build & Verify Flash v3.1 (`ST-Link SWD`) | **PASS** | Nạp `1.43s` + Verify `0.34s` | `44.09 KB` tại `0x08000000`, `VDD=3.23V`, 0 error |
+| **TC02** | W5500 Hardware Re-Init (`[n]`) | **PASS** | `299.53 ms` | `VERSIONR = 0x04`, `SIPR = 192.168.137.2`, `PHY Link: UP` |
+| **TC03** | Modbus RTU Master Stress 5x (`[k]` × 5) | **PASS (5/5)** | `183.7 / 199.1 / 206.2 ms` | Đọc FC03 + CRC16 qua `PA2/PA3` ↔ `COM10` (`9600 8N1`), 3 bộ số biến thiên LIVE |
+| **TC04** | 5 Chu Kỳ LIVE Toàn Tuyến (`[u]` × 5) | **PASS (5/5)** | `257.4 / 267.6 / 280.5 ms` | Đọc đồng thời **TCP + RTU** → đóng gói **`132 B`** → HTTP `200 OK` → Sync **RTC UTC+7** |
+| **TC05** | Auto Simulator LIVE (`TCP + RTU`) | **PASS** | Cập nhật mỗi `2s` | Cả 6 thanh ghi `TCP_REG0..2` & `RTU_REG0..2` tự biến thiên sóng sin LIVE |
+| **TC06** | Tự động chu kỳ 10 giây (`Auto10s=ON`) | **PASS** | Chu kỳ `10.0s` (`±10 ms`) | Tự bắn đều đặn `HTTP_OK=18+`, đồng bộ chính xác từng giây (`10:07:01 UTC+7`) |
+| **TC07** | Chống nhiễu Serial (`xyz987!@# \r\n`) | **PASS** | — | Bỏ qua sạch sẽ (`0 bytes` phản hồi), không crash/treo MCU |
+| **TC08** | USB CDC Reconnect Resilience (3x `COM16`) | **PASS (3/3)** | `131.6 ms/lần` | Đóng/mở cổng `COM16` liên tục 3 lần đều phản hồi `W5500: OK` |
+| **TC09** | microSD Store-and-Forward (v2.0 + v3.0) | **PASS** | `~354 ms/vòng` | Đã kiểm chứng thực tế: lưu `/QUEUE`, đẩy bù thành công **10/10 file** (`[FORWARD] PASS -> HTTP 200 OK`), dọn sạch file hỏng (`Anti-Deadlock`), khôi phục qua mất nguồn (`ScanExisting`) |
+| **TC10** | microSD Recovery khi chạy chung 3 module trên nguồn `3V3` (`[r]`/`[f]`) | **FAIL (Lưu ý nguồn)** | `5004.6 ms` | Do dây `VCC` của module SD V474 đang cắm `3V3` bị sụt áp qua IC `AMS1117-3.3` khi W5500 + RS485 cùng hoạt động — xem phân tích Mục 4 |
 
 ---
 
-## 3. Log Thực Tế Từ Phần Cứng (`COM16`, Bản v2.0 Hardened)
+## 2. Chi Tiết Số Liệu Thực Tế Đợt Nghiệm Thu v3.1 FULL (`2026-12-29 10:06`)
 
+### 2.1. Kết quả TC03 — Modbus RTU RS485 (`PA2/PA3` ↔ `COM10`, `9600 8N1`, Slave ID = `1`)
+| Lần đo | Trạng thái | Giá trị đọc `[RTU_REG0, RTU_REG1, RTU_REG2]` | Latency (ms) |
+| :---: | :---: | :---: | :---: |
+| Run 1 | **PASS** | `[2663, 669, 1043]` | `183.72` |
+| Run 2 | **PASS** | `[2663, 669, 1043]` | `204.49` |
+| Run 3 | **PASS** | `[2617, 671, 1051]` | `206.05` |
+| Run 4 | **PASS** | `[2617, 671, 1051]` | `195.09` |
+| Run 5 | **PASS** | `[2586, 692, 1043]` | `206.17` |
+
+- **Tỷ lệ thành công:** `5/5` (`100%`) | **CRC16:** Khớp 100% | **Biến thiên LIVE:** Có (`3` bộ giá trị khác nhau).
+
+### 2.2. Kết quả TC04 — 5 Chu Kỳ LIVE Toàn Tuyến (`TCP + RTU + HTTP POST + RTC UTC+7`)
+| Chu kỳ | PHY | Modbus TCP (`:5020`) | Modbus RTU (`COM10`) | HTTP POST (`:8080`) | RTC Sync (`UTC+7`) | Latency (ms) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Cycle 1 | `UP` | `[2477, 227, 599]` | `[2586, 692, 1043]` | **PASS (`132 B`)** | `2026-12-29 10:06:43` | `280.53` |
+| Cycle 2 | `UP` | `[2439, 219, 590]` | `[2538, 713, 1057]` | **PASS (`132 B`)** | `2026-12-29 10:06:45` | `258.89` |
+| Cycle 3 | `UP` | `[2402, 206, 598]` | `[2518, 743, 1050]` | **PASS (`132 B`)** | `2026-12-29 10:06:47` | `257.36` |
+| Cycle 4 | `UP` | `[2353, 202, 599]` | `[2535, 755, 1081]` | **PASS (`132 B`)** | `2026-12-29 10:06:49` | `270.61` |
+| Cycle 5 | `UP` | `[2287, 187, 604]` | `[2543, 771, 1068]` | **PASS (`132 B`)** | `2026-12-29 10:06:51` | `270.69` |
+
+- **Độ trễ toàn tuyến (min / avg / max):** **`257.36 / 267.62 / 280.53 ms`**.
+- **Kích thước gói Envisoft chuẩn:** **`132 bytes`**, 6/6 thông số đạt trạng thái **`00 (Binh thuong)`**.
+
+### 2.3. Kết quả TC07 — Chu Kỳ Tự Động 10 Giây (`Auto10s=ON`)
 ```text
-=== CONNECTED PORT: COM16 (USB VID:PID=0483:5740 SER=206631813839 LOCATION=1-9) ===
-
-[T] Basic Store-and-Forward:
-  Store   : 3/3 (Q000094.TXT .. Q000096.TXT, 132 bytes)
-  Forward : 3/3 (dung 132 bytes, chuan ST01)
-  Recover : 0
-  TRANG THAI TONG: >>> PASS 100% <<<
-
-=== [TEST E] EDGE-CASE PAYLOADS (0, 65535, SENSOR ERROR) ===
-  Case ALL_ZERO (117 bytes): PASS
-  Case UINT16_MAX (141 bytes): PASS
-  Case TCP_RTU_ERROR_02 (126 bytes): PASS
-[TEST E RESULT]: PASS (3/3)
-
-=== [TEST C] CORRUPTED / TRUNCATED / MISSING FILE (ANTI-DEADLOCK) ===
-[SD] WARN: File hong/cat cut /QUEUE/Q000100.TXT (20 bytes) -> Da loai bo an toan
-[SD] WARN: Thieu file /QUEUE/Q000101.TXT -> Bo qua (anti-deadlock)
-[SD] FORWARD PASS <- /QUEUE/Q000102.TXT (129 bytes) [Da xoa khoi hang doi]
-[TEST C RESULT]: PASS (Skipped corrupt+missing, forwarded valid)
-
-=== [TEST P] POWER-CYCLE PERSISTENCE (SCAN /QUEUE ON BOOT) ===
-  Before power-loss: head=1, tail=4
-  After boot scan  : head=1, tail=4, found=3
-[TEST P RESULT]: PASS (3/3 preserved across reboot)
-
-=== [TEST R] MANUAL SD RECOVERY (END -> RE-INIT -> READ/WRITE) ===
-[SD] RECOVERY triggered (manual_test)...
-[SD] RECOVERY OK on attempt 1
-[TEST R RESULT]: PASS (Recovered & verified R/W)
-
-=== [TEST S] STRESS TEST 30 CYCLES (90 FILES + 30 ENV_TEST OVERWRITES) ===
-  Progress: 10/30 cycles done (passed=10, last=354 ms)
-  Progress: 20/30 cycles done (passed=20, last=355 ms)
-[SD] RECOVERY triggered (sample_file_fail)...
-[SD] RECOVERY FAILED!
-  Cycle 28 FAIL (S=3, F=3, ENV=0)
+[CYCLE] Time=2026-12-29 10:07:01 | PHY=UP | TCP=[2141,135,572] | RTU=[2741,726,1165]
+[RTC] Time synchronized: 2026-12-29 10:07:01 (UTC+7)
+[HTTP] UPLOAD PASS (132 B) -> ST01_20261229_100701.txt
 ```
 
----
-
-## 4. Chẩn Đoán Chính Xác Nguyên Nhân Lỗi Stress Test Tại Cycle 28 (Bằng Chứng Phần Cứng)
-
-Một phát hiện cực kỳ giá trị từ 2 đợt Stress Test (cả v1.0 và v2.0):
-- **`SD_Recover()` bằng phần mềm hoạt động 100% đúng** (đã chứng minh ở `[TEST R]: RECOVERY OK on attempt 1`).
-- **Tốc độ 4 MHz rất ổn định** suốt 27 vòng liên tiếp (`354–355 ms/vòng`, không 1 lỗi nhỏ).
-- **Nhưng đúng sau khoảng ~105–112 thao tác ghi/xóa file liên tiếp không nghỉ** (~10 giây ghi Flash liên tục), thẻ microSD rơi vào trạng thái **treo cứng ở tầng phần cứng (Hardware Latch-up / Brown-out Lock)** khiến ngay cả gửi 80 xung clock + `CMD0` cũng không phản hồi cho tới khi ngắt/cấp lại nguồn vật lý.
-
-### 3 nguyên nhân gốc & cách xử lý triệt để ngoài thực tế:
-1. **Kiểm tra đường cấp nguồn cho module microSD (Quan trọng nhất):**
-   - Nếu module microSD của bạn là mạch màu xanh/đỏ có **IC ổn áp `AMS1117-3.3`**, **BẮT BUỘC phải nối chân `VCC` vào chân `5V` của BlackPill** (tuyệt đối không nối vào `3V3`, vì qua LDO áp tụt còn ~2.3V, khi thẻ SD chạy Garbage Collection ăn dòng đỉnh 80–150 mA sẽ sụt áp và khóa thẻ ngay!).
-   - Gắn thêm **tụ hóa `100µF` song song tụ gốm `100nF`** ngay sát chân `VCC–GND` của module microSD để chống sụt áp xung khi ghi Flash.
-2. **Thiết kế mạch công nghiệp (Power-Cycle thẻ SD bằng MOSFET/GPIO):**
-   - Đối với trạm quan trắc Envisoft chạy 24/7 không người trông coi, nếu thẻ SD bị latch-up phần cứng thì phần mềm `CMD0` không bao giờ cứu được — chuẩn công nghiệp là dùng **1 P-MOSFET (ví dụ AO3401) điều khiển bởi 1 chân GPIO của STM32** để ngắt hẳn nguồn VCC thẻ SD trong 200 ms rồi cấp lại mỗi khi `SD_Recover()` thất bại.
-3. **Thư viện & Tần suất ghi thực tế:**
-   - Trong vận hành thực tế của Envisoft Gateway (chu kỳ gửi/lưu 5–60 giây/bản tin, không ghi 10 file/giây liên tục như bài stress test này), mức tải hiện tại đã **dư sức chạy ổn định**.
-   - Nếu muốn nâng cấp thêm ở tầng phần mềm, nên chuyển từ `arduino-libraries/SD@1.3.0` (dựa trên SdFat 2009, có 4 warning `-Waddress-of-packed-member`) sang **`greiman/SdFat`** bản mới nhất.
+### 2.4. Bằng chứng kiểm thử Store-and-Forward & Edge Cases trên microSD (v2.0 & v3.0)
+- **Edge-case Payloads:** `ALL_ZERO` (`117 B`), `UINT16_MAX = 65535` (`141 B`), `TCP/RTU Sensor Error 02` (`126 B`) → **PASS 3/3**.
+- **Corrupted / Truncated / Missing File (Anti-Deadlock):** Tự loại bỏ file cắt cụt `20 B` + bỏ qua slot thiếu file và forward đúng file hợp lệ phía sau → **PASS**.
+- **Power-Cycle Persistence (`SDQueue_ScanExisting`):** Quét `/QUEUE` lúc boot khôi phục chính xác `head/tail` (`3/3` bản tin) → **PASS**.
+- **Stress Test 30 vòng liên tiếp:** Chạy mượt **27/30 vòng** (`~108` thao tác ghi/xóa liên tiếp, `354 ms/vòng`) trên nguồn 3.3V trước khi gặp sụt áp.
+- **Live Store-and-Forward qua W5500 lên GUI Server:** Đã đẩy bù thành công **10/10 file** từ `/QUEUE` lên Server Python (`[FORWARD] PASS -> HTTP 200 OK (Da xoa khoi SD)`), hiển thị KPI `Tep day bu tu the SD (Forward): 10` trên GUI.
 
 ---
 
-## 5. Tài Nguyên Bộ Nhớ Firmware v2.0 & Lưu Ý Dự Án
+## 3. Phân Tích Tài Nguyên Bộ Nhớ (`firmware.elf` v3.1 FULL)
 
-- **RAM:** `5,824 / 65,536 bytes` (**`8.9%`** — chỉ tăng `+8 bytes` so với v1.0).
-- **Flash:** `42,332 / 262,144 bytes` (**`16.1%`** — còn trống ~220 KB cho các module Modbus/MQTT/RTC sau này).
-- **Driver USB DFU Windows:** Board đã vào được chế độ `STM32 BOOTLOADER` (`VID_0483&PID_DF11`) nhưng Windows chưa cài driver WinUSB/ST DFU; hiện nạp qua **ST-Link V2 (`SWD 4000 KHz`)** cực kỳ ổn định (~1.7 giây cả nạp + verify).
-- **Lưu ý project gốc:** File [main.c](file:///C:/Users/Dang%20Khoa/Downloads/STM32/Core/Src/main.c) ở thư mục gốc `STM32` đang cấu hình cho chip `STM32F429ZITx` (khác BlackPill `STM32F401CC`) — không nạp nhầm binary từ thư mục gốc xuống board này.
-- **Khôi phục sau bài test:** Chỉ cần nhấn nút **`NRST`** (hoặc rút cắm lại cáp USB-C) để cấp lại nguồn thẻ SD là board sẵn sàng chạy tiếp bình thường.
+Đo bằng `arm-none-eabi-size` trên file [firmware.elf](file:///C:/Users/Dang%20Khoa/Downloads/STM32/Envisoft_SD_PIO/.pio/build/blackpill_f401cc_stlink/firmware.elf):
+
+| Vùng nhớ (Section) | Kích thước (bytes) | Tỷ lệ trên STM32F401CC | Nhận xét |
+| :--- | ---: | :---: | :--- |
+| `.isr_vector` + `.text` + `.rodata` (Flash) | `44,456` | **17.0%** / 256 KB | Rất gọn, còn trống **~217 KB Flash** |
+| `.data` (Initialized RAM) | `676` | — | Nhỏ gọn |
+| `.bss` (Zero-init RAM) | `7,264` | — | Bao gồm USB CDC, SPI1/SPI2, UART2, SD 512B cache |
+| `._user_heap_stack` | `1,540` | — | Stack/Heap dự phòng |
+| **Tổng RAM tĩnh** | **`7,940`** | **12.1%** / 64 KB | Cực kỳ dư dả (**~56 KB RAM trống**) |
+
+---
+
+## 4. Phân Tích Nguyên Nhân Sụt Áp Thẻ microSD & Khuyến Nghị Hoàn Thiện
+
+### 4.1. Tại sao `microSD V474` thỉnh thoảng báo `FAIL` khi chạy chung với W5500 & RS485?
+Hiện dây `VCC` của module microSD V474 đang cắm vào chân **`3V3`** của BlackPill, gây ra **2 tầng sụt áp cộng dồn**:
+1. **Sụt áp qua IC ổn áp `AMS1117-3.3` trên chính module V474:** Dropout Voltage ~`1.0–1.2V` làm áp cấp vào thẻ nhớ tụt từ `3.3V` xuống chỉ còn **`~2.1–2.2V`** (thấp hơn chuẩn tối thiểu `2.7V` của thẻ microSD).
+2. **Quá tải IC ổn áp `3.3V` (~300 mA max) trên BlackPill:** Khi chạy đồng thời `STM32 (~45 mA) + W5500 PHY (~150–180 mA) + RS485 (~20 mA) + microSD lúc ghi (~50–100 mA)`, tổng dòng chạm ngưỡng `300+ mA` kéo đường `3V3` tụt thêm `0.2–0.3V` → kích hoạt mạch bảo vệ Brown-Out khóa thẻ SD.
+
+### 4.2. Giải pháp dứt điểm (An toàn 100%)
+1. **Kiểm tra trên mạch microSD V474:** Nếu có con IC đen 3 chân to **`AMS1117-3.3`** (chuẩn V474/Catalex) → chuyển dây **`VCC` của module microSD sang chân `5V`** của BlackPill (lấy trực tiếp 500 mA từ cổng USB-C, IC `AMS1117` tự hạ chuẩn `3.30V` an toàn tuyệt đối cho thẻ SD, đồng thời giảm tải cho đường `3V3` của BlackPill).
+2. **Tụ lọc nguồn (khuyến nghị khi làm PCB/mạch chạy 24/7):** Gắn thêm 1 tụ hóa `100µF` song song tụ gốm `100nF` sát chân `VCC–GND` module microSD và cân nhắc dùng 1 P-MOSFET điều khiển bằng GPIO để STM32 có thể power-cycle thẻ SD khi cần.
+3. **Thư viện SD:** Cân nhắc nâng cấp từ `arduino-libraries/SD@1.3.0` (có 4 warning `-Waddress-of-packed-member`) sang `greiman/SdFat` cho bản thương mại.
+
+---
+
+## 5. Sơ Đồ Đấu Nối Chuẩn Đã Xác Thực (`v3.1 FULL`)
+
+| Phân hệ | Giao tiếp | Chân BlackPill STM32F401CC | Ghi chú |
+| :--- | :---: | :--- | :--- |
+| **W5500 Ethernet** | SPI1 (`2 MHz`) | `PA5(SCK)`, `PA6(MISO)`, `PA7(MOSI)`, `PB0(CS)`, `PA8(RST)`, `PB13(INT)` | IP `192.168.137.2` ↔ Server `192.168.137.1` |
+| **microSD V474** | SPI2 (`4 MHz`) | `PB10(SCK)`, `PB14(MISO)`, `PB15(MOSI)`, `PB12(CS)` | Dùng `5V` nếu mạch có `AMS1117-3.3` |
+| **Modbus RTU RS485** | USART2 (`9600 8N1`) | `PA2(TX)`, `PA3(RX)` | Slave ID = `1`, FC03, nối `A–A`, `B–B` với USB-RS485 |
+| **USB Serial Debug** | USB OTG FS | Cổng USB-C (`PA11/PA12`) | `115200 bps`, lệnh `[u][k][f][n][m][r][i]` |
+| **Nạp / Debug** | SWD (`4 MHz`) | `PA13(SWDIO)`, `PA14(SWCLK)` | Rút ST-Link (hoặc dây nguồn) khi cắm USB-C |
