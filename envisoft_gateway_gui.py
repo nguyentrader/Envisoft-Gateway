@@ -352,14 +352,29 @@ class EnvisoftMonitorApp:
         self.root.after(150, self.poll_events)
 
 
+def get_local_ipv4s():
+    ips = set()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ips.add(info[4][0])
+    except Exception:
+        pass
+    return sorted(ips)
+
+
 def main():
     threading.Thread(target=modbus_tcp_server_thread, daemon=True).start()
     threading.Thread(target=http_server_thread, daemon=True).start()
 
     root = tk.Tk()
     EnvisoftMonitorApp(root)
+    ips = get_local_ipv4s()
     log_event("SYSTEM", f"Thu muc luu tep Envisoft: {UPLOAD_DIR}")
-    log_event("SYSTEM", "San sang nhan ket noi tu STM32 Gateway (192.168.137.2 -> 192.168.137.1)")
+    log_event("SYSTEM", f"IPv4 hien co tren PC: {', '.join(ips) if ips else 'khong ro'}")
+    if "192.168.137.1" in ips:
+        log_event("SYSTEM", "OK: Da phat hien IP Windows ICS 192.168.137.1 -> San sang nhan STM32 (192.168.137.2)!")
+    else:
+        log_event("WARN", "Chua thay IP 192.168.137.1 tren PC! Hay bat Windows ICS hoac dat IP tinh Ethernet = 192.168.137.1")
     root.mainloop()
 
 

@@ -251,6 +251,16 @@ static bool W5500_Init(void)
     W5500_WriteBuf(W5500_BSB_COMMON, W5500_SHAR, NET_MAC,    6);
     W5500_WriteBuf(W5500_BSB_COMMON, W5500_SIPR, NET_IP,     4);
 
+    /* Doc nguoc SIPR de xac nhan 100% SPI1 MOSI/MISO/CS hoat dong chuan */
+    uint8_t ip_chk[4] = {0};
+    W5500_ReadBuf(W5500_BSB_COMMON, W5500_SIPR, ip_chk, 4);
+    if (memcmp(ip_chk, NET_IP, 4) != 0)
+    {
+        Serial.println("[W5500] SIPR verify FAIL!");
+        g_w5500_ready = false;
+        return false;
+    }
+
     g_w5500_ready = true;
     return true;
 }
@@ -334,13 +344,15 @@ static uint16_t W5500_SockRecv(uint8_t s, uint8_t *buf, uint16_t max_len, uint32
         uint16_t rsr = W5500_Read16(reg, Sn_RX_RSR);
         if (rsr > 0)
         {
-            delay(15); /* cho nhan tron goi */
+            delay(30); /* cho nhan tron goi HTTP header + body */
             rsr = W5500_Read16(reg, Sn_RX_RSR);
             uint16_t to_read = (rsr > max_len) ? max_len : rsr;
             uint16_t ptr = W5500_Read16(reg, Sn_RX_RD);
             W5500_ReadBuf(rxb, ptr, buf, to_read);
             W5500_Write16(reg, Sn_RX_RD, (uint16_t)(ptr + to_read));
             W5500_Write8(reg, Sn_CR, CMD_RECV);
+            uint32_t tc = millis();
+            while (W5500_Read8(reg, Sn_CR) != 0U && (millis() - tc < 50)) { delay(1); }
             return to_read;
         }
         uint8_t sr = W5500_Read8(reg, Sn_SR);
@@ -807,22 +819,23 @@ void setup()
     Serial.println("  ENVISOFT GATEWAY v3.0 UNIFIED (W5500 SPI1 + SD SPI2)  ");
     Serial.println("========================================================");
 
-    /* 1. Khoi tao W5500 tren SPI1 (A5/A6/A7, CS=B0, RST=A8) */
-    if (W5500_Init()) Serial.println("[W5500] INIT OK (IP: 192.168.137.2 -> Server: 192.168.137.1)");
-    else              Serial.println("[W5500] INIT FAIL (Kiem tra A5/A6/A7/B0/A8 & nguon 3.3V/5V)");
-
-    /* 2. Khoi tao microSD V474 tren SPI2 (B13/B14/B15, CS=B12) */
+    /* 1. Khoi tao microSD V474 tren SPI2 TRUOC (B10/B14/B15, CS=B12)
+     *    de global SPI chuyen han sang SPI2, khong anh huong SPI1 cua W5500 */
     if (SD_InitLowLevel())
     {
         g_sd_ready = true;
         uint32_t pending = SDQueue_ScanExisting();
-        Serial.print("[SD] INIT OK (SPI2 4 MHz) | Pending files in /QUEUE: ");
+        Serial.print("[SD] INIT OK (SPI2 4 MHz: B10/B14/B15/B12) | Pending in /QUEUE: ");
         Serial.println(pending);
     }
     else
     {
-        Serial.println("[SD] INIT FAIL (Kiem tra B13/B14/B15/B12 & nguon 5V vao V474)");
+        Serial.println("[SD] INIT FAIL (Kiem tra B10/B14/B15/B12 & nguon 5V vao V474)");
     }
+
+    /* 2. Khoi tao W5500 tren SPI1 (A5/A6/A7, CS=B0, RST=A8, INT=B13) */
+    if (W5500_Init()) Serial.println("[W5500] INIT OK (SPI1: A5/A6/A7/B0/A8/B13 | IP: 192.168.137.2)");
+    else              Serial.println("[W5500] INIT FAIL (Kiem tra A5/A6/A7/B0/A8 & nguon 3.3V/5V)");
 
     PrintStatus();
     g_last_cycle_ms = millis() - AUTO_CYCLE_PERIOD_MS + 2000UL; /* chay chu ky dau sau 2s */
