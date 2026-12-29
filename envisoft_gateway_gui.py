@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+"""
+envisoft_gateway_gui.py
+---------------------------------------------------------------------------
+Giao dien giam sat & may chu kiem thu da luong cho Envisoft-Gateway (Nhom N08)
+- Khong can cai them thu vien ngoai (dung san tkinter, http.server, socket).
+- Chay song song:
+    1. Modbus TCP Slave Server (0.0.0.0:5020) - FC03, chinh duoc gia tri LIVE
+    2. Envisoft HTTP POST Server (0.0.0.0:8080/upload) - luu file vao uploads/
+       va tra ve Date: GMT de STM32 dong bo gio Viet Nam (UTC+7)
+- Co nut bat/tat HTTP Server 1-click de demo LIVE Store-and-Forward voi the SD!
+---------------------------------------------------------------------------
+"""
+
+import os
+import queue
+import socket
+import struct
+import threading
+import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import tkinter as tk
+from tkinter import ttk, messagebox
+
+UPLOAD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "uploads")
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+MODBUS_TCP_PORT = 5020
+HTTP_PORT = 8080
+
+# Shared runtime state
+state_lock = threading.Lock()
+tcp_registers = [2300, 150, 500]
+http_accepting = True
+stats = {
+    "total_files": 0,
+    "queued_forwarded": 0,
+    "tcp_requests": 0,
+    "last_file": "---",
+    "last_ts": "---",
+    "last_size": 0,
+    "last_payload": "",
+}
+ui_events = queue.Queue()
+
+
+def log_event(tag: str, msg: str):
+    now = datetime.datetime.now().strftime("%H:%M:%S")
+    ui_events.put(("log", f"[{now}] [{tag}] {msg}"))
+
+
+# =========================================================================
+# 1. MODBUS TCP SLAVE SERVER (PORT 5020)
+# =========================================================================
+def handle_modbus_client(conn: socket.socket, addr):
+    try:
+        conn.settimeout(3.0)
+        req = conn.recv(256)
+        if len(req) < 12:
+            return
+        tx_id, proto_id, _length, unit_id, func_code, start_addr, qty = struct.unpack(">HHHBBHH", req[:12])
+        if proto_id != 0 or func_code != 3 or qty < 1 or qty > 10:
+            return
+
+        with state_lock:
+            regs = list(tcp_registers)
+            stats["tcp_requests"] += 1
+
+        out_regs = []
+        for i in range(qty):
+            idx = start_addr + i
+            out_regs.append(regs[idx] if 0 <= idx < len(regs) else 0)
+
+        byte_count = qty * 2
+        pdu = struct.pack(">BB", func_code, byte_count) + b"".join(struct.pack(">H", v & 0xFFFF) for v in out_regs)
+        mbap = struct.pack(">HHHB", tx_id, 0, len(pdu) + 1, unit_id)
+        conn.sendall(mbap + pdu)
+        log_event("MODBUS-TCP", f"Client {addr[0]} doc FC03 -> {out_regs}")
+        ui_events.put(("refresh", None))
+    except Exception:
+        pass
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def modbus_tcp_server_thread():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        srv.bind(("0.0.0.0", MODBUS_TCP_PORT))
+        srv.listen(8)
+        log_event("MODBUS-TCP", f"Dang lang nghe tren cong 0.0.0.0:{MODBUS_TCP_PORT}")
+    except Exception as e:
+        log_event("ERROR", f"Khong mo duoc Modbus TCP :{MODBUS_TCP_PORT} ({e})")
+        return
+
+    while True:
+        try:
+            conn, addr = srv.accept()
+            threading.Thread(target=handle_modbus_client, args=(conn, addr), daemon=True).start()
+        except Exception:
+            break
+
+
+# =========================================================================
+# 2. ENVISOFT HTTP POST SERVER (PORT 8080)
+# =========================================================================
+class EnvisoftHTTPHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        return  # suppress default stderr noise
+
+    def do_POST(self):
+        with state_lock:
+            online = http_accepting
+
+        if not online:
+            # Gia lap mat mang / server ngung nhan -> Gateway se STORE vao the SD
+            self.send_response(503)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(b"Server offline (simulated)")
+            log_event("HTTP-OFFLINE", f"Tu choi POST {self.path} (503) -> Gateway se luu vao the SD!")
+            return
+
+        content_len = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(content_len) if content_len > 0 else b""
+        x_filename = self.headers.get("X-Filename", "")
+
+        now_str = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        is_forwarded = "QUEUE" in x_filename.upper()
+        prefix = "forwarded" if is_forwarded else "gateway"
+        saved_name = f"{prefix}_{now_str}.txt"
+        saved_path = os.path.join(UPLOAD_DIR, saved_name)
+
+        with open(saved_path, "wb") as f:
+            f.write(body)
+
+        text_body = body.decode("utf-8", errors="replace")
+        lines = [ln.strip() for ln in text_body.splitlines() if ln.strip()]
+        ts_line = lines[1] if len(lines) >= 2 else datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        with state_lock:
+            stats["total_files"] += 1
+            if is_forwarded:
+                stats["queued_forwarded"] += 1
+            stats["last_file"] = saved_name
+            stats["last_ts"] = ts_line
+            stats["last_size"] = len(body)
+            stats["last_payload"] = text_body
+
+        resp_body = b"HTTP upload OK"
+        self.send_response(200)
+        self.send_header("Content-type", "text/plain")
+        self.send_header("Content-Length", str(len(resp_body)))
+        self.end_headers()
+        self.wfile.write(resp_body)
+
+        tag = "SD-FORWARD" if is_forwarded else "HTTP-POST"
+        log_event(tag, f"Nhan {saved_name} ({len(body)} B) | X-Filename={x_filename or 'N/A'} | TS={ts_line}")
+        ui_events.put(("refresh", None))
+
+
+def http_server_thread():
+    try:
+        httpd = ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), EnvisoftHTTPHandler)
+        log_event("HTTP-SERVER", f"Dang lang nghe POST http://0.0.0.0:{HTTP_PORT}/upload")
+        httpd.serve_forever()
+    except Exception as e:
+        log_event("ERROR", f"Khong mo duoc HTTP Server :{HTTP_PORT} ({e})")
+
+
+# =========================================================================
+# 3. GIAO DIEN TKINTER (PHONG CACH CE-UIT EMERALD GREEN)
+# =========================================================================
+class EnvisoftMonitorApp:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.root.title("Envisoft Gateway Monitor -- Nhom N08 (UIT - CE)")
+        self.root.geometry("1040x680")
+        self.root.configure(bg="#F4FBF8")
+
+        # Header
+        hdr = tk.Frame(root, bg="#006B4E", height=64)
+        hdr.pack(fill=tk.X)
+        hdr.pack_propagate(False)
+
+        tk.Label(
+            hdr,
+            text="ENVISOFT GATEWAY MONITOR  |  NHOM N08 (STM32 + W5500 + microSD)",
+            bg="#006B4E", fg="white", font=("Arial", 14, "bold")
+        ).pack(side=tk.LEFT, padx=16, pady=14)
+
+        self.status_badge = tk.Label(
+            hdr, text="  SERVER: ONLINE (200 OK)  ",
+            bg="#00B050", fg="white", font=("Arial", 10, "bold"), padx=10, pady=4
+        )
+        self.status_badge.pack(side=tk.RIGHT, padx=16)
+
+        # Control & KPI Row
+        top_row = tk.Frame(root, bg="#F4FBF8")
+        top_row.pack(fill=tk.X, padx=14, pady=10)
+
+        self.kpi_total = self._make_kpi(top_row, "Tong tep Envisoft da nhan", "0", "#006B4E")
+        self.kpi_fwd   = self._make_kpi(top_row, "Tep day bu tu the SD (Forward)", "0", "#009E5A")
+        self.kpi_ts    = self._make_kpi(top_row, "Nhan thoi gian moi nhat (UTC+7)", "---", "#1E4E79")
+
+        # Offline Simulation Button
+        btn_frame = tk.Frame(top_row, bg="#F4FBF8")
+        btn_frame.pack(side=tk.RIGHT, padx=4)
+        self.toggle_btn = tk.Button(
+            btn_frame,
+            text="NGAT SERVER\n(Gia lap mat mang)",
+            bg="#C0392B", fg="white", activebackground="#96281B", activeforeground="white",
+            font=("Arial", 10, "bold"), width=20, height=3, relief=tk.FLAT, cursor="hand2",
+            command=self.toggle_server
+        )
+        self.toggle_btn.pack()
+
+        # Middle split: Left (Modbus TCP controls + Sensor table), Right (Latest Envisoft file)
+        mid = tk.Frame(root, bg="#F4FBF8")
+        mid.pack(fill=tk.BOTH, expand=False, padx=14, pady=4)
+
+        left_box = tk.LabelFrame(
+            mid, text=" Gia tri Thanh ghi & Cam bien (Chinh LIVE Modbus TCP :5020) ",
+            bg="white", fg="#006B4E", font=("Arial", 10, "bold"), padx=10, pady=8
+        )
+        left_box.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 8))
+
+        # Live Modbus TCP Register Editor
+        edit_row = tk.Frame(left_box, bg="white")
+        edit_row.pack(fill=tk.X, pady=(0, 8))
+        self.reg_vars = [tk.StringVar(value=str(v)) for v in tcp_registers]
+        for idx, lbl in enumerate(["TCP_REG0:", "TCP_REG1:", "TCP_REG2:"]):
+            tk.Label(edit_row, text=lbl, bg="white", font=("Arial", 9, "bold")).pack(side=tk.LEFT, padx=(0, 3))
+            tk.Entry(edit_row, textvariable=self.reg_vars[idx], width=7, font=("Consolas", 10)).pack(side=tk.LEFT, padx=(0, 8))
+        tk.Button(
+            edit_row, text="Cap nhat TCP", bg="#006B4E", fg="white",
+            font=("Arial", 9, "bold"), relief=tk.FLAT, padx=10, cursor="hand2",
+            command=self.apply_tcp_regs
+        ).pack(side=tk.LEFT)
+
+        cols = ("param", "value", "status")
+        self.tree = ttk.Treeview(left_box, columns=cols, show="headings", height=6)
+        self.tree.heading("param", text="Ma thong so")
+        self.tree.heading("value", text="Gia tri do")
+        self.tree.heading("status", text="Ma trang thai")
+        self.tree.column("param", width=150, anchor=tk.W)
+        self.tree.column("value", width=120, anchor=tk.CENTER)
+        self.tree.column("status", width=150, anchor=tk.CENTER)
+        self.tree.pack(fill=tk.BOTH, expand=True)
+
+        right_box = tk.LabelFrame(
+            mid, text=" Noi dung tep Envisoft moi nhat (uploads/) ",
+            bg="white", fg="#006B4E", font=("Arial", 10, "bold"), padx=10, pady=8
+        )
+        right_box.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
+
+        self.file_meta_lbl = tk.Label(
+            right_box, text="Tep: ---  |  Kich thuoc: 0 bytes",
+            bg="white", fg="#4A5568", font=("Arial", 9, "italic"), anchor=tk.W
+        )
+        self.file_meta_lbl.pack(fill=tk.X, pady=(0, 4))
+
+        self.payload_text = tk.Text(
+            right_box, height=9, width=42, bg="#F8FAFC", fg="#1A202C",
+            font=("Consolas", 10), relief=tk.SOLID, bd=1
+        )
+        self.payload_text.pack(fill=tk.BOTH, expand=True)
+
+        # Bottom: Live Event Log
+        log_box = tk.LabelFrame(
+            root, text=" Nhat ky van hanh thoi gian thuc (Modbus TCP :5020 | HTTP POST :8080 | SD Forward) ",
+            bg="white", fg="#006B4E", font=("Arial", 10, "bold"), padx=10, pady=6
+        )
+        log_box.pack(fill=tk.BOTH, expand=True, padx=14, pady=(6, 12))
+
+        self.log_text = tk.Text(
+            log_box, height=10, bg="#111827", fg="#D1FAE5",
+            font=("Consolas", 9.5), relief=tk.FLAT
+        )
+        self.log_text.pack(fill=tk.BOTH, expand=True)
+
+        self.root.after(150, self.poll_events)
+
+    def _make_kpi(self, parent, title, val, color):
+        card = tk.Frame(parent, bg="white", highlightbackground="#9CD8BC", highlightthickness=1, padx=14, pady=8)
+        card.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 10))
+        tk.Label(card, text=title, bg="white", fg="#4A5568", font=("Arial", 9)).pack(anchor=tk.W)
+        v_lbl = tk.Label(card, text=val, bg="white", fg=color, font=("Arial", 18, "bold"))
+        v_lbl.pack(anchor=tk.W)
+        return v_lbl
+
+    def toggle_server(self):
+        global http_accepting
+        with state_lock:
+            http_accepting = not http_accepting
+            online = http_accepting
+        if online:
+            self.status_badge.config(text="  SERVER: ONLINE (200 OK)  ", bg="#00B050")
+            self.toggle_btn.config(text="NGAT SERVER\n(Gia lap mat mang)", bg="#C0392B")
+            log_event("CONTROL", "DA BAT LAI HTTP SERVER -> Cho STM32 tu dong day bu tu the SD!")
+        else:
+            self.status_badge.config(text="  SERVER: OFFLINE (503)  ", bg="#C0392B")
+            self.toggle_btn.config(text="BAT LAI SERVER\n(Nhan day bu SD)", bg="#009E5A")
+            log_event("CONTROL", "DA NGAT HTTP SERVER -> STM32 se chuyen sang STORE vao the SD!")
+
+    def apply_tcp_regs(self):
+        try:
+            vals = [max(0, min(65535, int(v.get().strip()))) for v in self.reg_vars]
+        except ValueError:
+            messagebox.showerror("Loi gia tri", "Vui long nhap so nguyen 0..65535 cho thanh ghi Modbus TCP.")
+            return
+        with state_lock:
+            tcp_registers[:] = vals
+        log_event("CONTROL", f"Da cap nhat thanh ghi Modbus TCP thanh {vals}")
+
+    def refresh_ui(self):
+        with state_lock:
+            st = dict(stats)
+        self.kpi_total.config(text=str(st["total_files"]))
+        self.kpi_fwd.config(text=str(st["queued_forwarded"]))
+        self.kpi_ts.config(text=st["last_ts"])
+        self.file_meta_lbl.config(text=f"Tep: {st['last_file']}  |  Kich thuoc: {st['last_size']} bytes")
+
+        self.payload_text.delete("1.0", tk.END)
+        self.payload_text.insert(tk.END, st["last_payload"])
+
+        # Parse table lines
+        for row in self.tree.get_children():
+            self.tree.delete(row)
+        lines = [ln.strip() for ln in st["last_payload"].splitlines() if ln.strip()]
+        for ln in lines[2:]:
+            parts = ln.split("\t")
+            if len(parts) >= 3:
+                st_txt = "00 (Binh thuong)" if parts[2] == "00" else f"{parts[2]} (Loi/Canh bao)"
+                self.tree.insert("", tk.END, values=(parts[0], parts[1], st_txt))
+
+    def poll_events(self):
+        try:
+            while True:
+                kind, payload = ui_events.get_nowait()
+                if kind == "log":
+                    self.log_text.insert(tk.END, payload + "\n")
+                    self.log_text.see(tk.END)
+                elif kind == "refresh":
+                    self.refresh_ui()
+        except queue.Empty:
+            pass
+        self.root.after(150, self.poll_events)
+
+
+def main():
+    threading.Thread(target=modbus_tcp_server_thread, daemon=True).start()
+    threading.Thread(target=http_server_thread, daemon=True).start()
+
+    root = tk.Tk()
+    EnvisoftMonitorApp(root)
+    log_event("SYSTEM", f"Thu muc luu tep Envisoft: {UPLOAD_DIR}")
+    log_event("SYSTEM", "San sang nhan ket noi tu STM32 Gateway (192.168.137.2 -> 192.168.137.1)")
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

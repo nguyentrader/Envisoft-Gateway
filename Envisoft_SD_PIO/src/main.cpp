@@ -1,34 +1,25 @@
 /*
- * main.cpp (PlatformIO - BlackPill STM32F401CC / STM32F411CE)
+ * main.cpp (v3.0 UNIFIED: BlackPill STM32F401CC + W5500 SPI1 + microSD V474 SPI2)
  * -------------------------------------------------------------------------
- * Production-hardened microSD Store-and-Forward chuan Envisoft (SPI2)
- * dong bo dinh dang voi project Envisoft-Gateway.
+ * Firmware TICH HOP DONG THOI ca W5500 (SPI1) va the nho microSD V474 (SPI2)
+ * chay LIVE Store-and-Forward chuan Envisoft (132 bytes, UTC+7):
+ *   - Co mang (LAN cam & gateway_test_server.py dang chay):
+ *       1. Doc Modbus TCP that tu 192.168.137.1:5020 (W5500 Socket 0)
+ *       2. Gui HTTP POST /upload -> 192.168.137.1:8080 (W5500 Socket 1)
+ *       3. Tu dong dong bo gio Viet Nam (UTC+7) tu HTTP Date: header
+ *       4. Tu dong day bu (FORWARD) toan bo file dang cho trong /QUEUE tren the SD!
+ *   - Mat mang (rut cap LAN hoac tat server):
+ *       -> Tu dong luu (STORE) ban tin Envisoft vao /QUEUE/Qxxxxxx.TXT tren the SD V474!
  *
- * Cai tien do tin cay:
- *   1. Ep xung SPI2 on dinh 4 MHz (SD_SPI_CLOCK_HZ) cho day jumper & tai ghi cao.
- *   2. Tu dong phuc hoi the SD (SD_Recover: SD.end -> SPI reset -> 80 dummy clocks
- *      -> SD.begin retry) khi gap loi mo/ghi/doc file.
- *   3. Tu dong quet thu muc /QUEUE luc khoi dong (SDQueue_ScanExisting) de bao toan
- *      du lieu qua mat nguon (power-cycle persistence).
- *   4. Chong ket queue_head khi gap file bi hong / cat cut / thieu file.
- *   5. Gioi han so file toi da (QUEUE_MAX_FILES) kieu ring-buffer chong day the.
- *   6. Bo test case thuc te toan dien qua USB CDC Serial (115200 bps):
- *        't'/'T' : Test Store-and-Forward co ban (3 ban tin + /ENV_TEST.TXT)
- *        'e'     : Test gia tri bien payload (0, 65535, mat ket noi TCP/RTU)
- *        'c'     : Test xu ly file hong/cat cut (anti-deadlock)
- *        'p'     : Test gia lap mat dien & phuc hoi hang doi tu the SD
- *        'r'     : Test chu dong ngat & khoi phuc lai the SD (SD_Recover)
- *        's'     : Stress test 30 vong lien tiep (90 file create/write/read/delete)
- *        'i'     : Xem trang thai he thong & thong ke SD
- *        'a'     : Chay tat ca bai test thuc te
- *
- * NOI DAY BLACKPILL <-> MODULE microSD (SPI2):
- *   B13 (PB13)  --->  SCK / CLK
- *   B14 (PB14)  --->  MISO / DO
- *   B15 (PB15)  --->  MOSI / DI
- *   B12 (PB12)  --->  CS
- *   5V / 3V3    --->  VCC (module xanh co IC ha ap PHAI dung 5V; mach tran dung 3V3)
- *   G / GND     --->  GND
+ * NOI DAY KHONG DUNG CHAN TREN BLACKPILL DEN:
+ *   [W5500 -> SPI1]        [SD V474 -> SPI2]       [ST-Link V2]
+ *   A5  -> SCK             B13 -> SCK              DIO -> SWDIO
+ *   A6  -> MISO            B14 -> MISO             CLK -> SWCLK
+ *   A7  -> MOSI            B15 -> MOSI             G   -> GND
+ *   B0  -> CS              B12 -> CS               (bo day 3.3V khi cam USB-C)
+ *   A8  -> RST             5V  -> VCC (BAT BUOC 5V)
+ *   3V3 -> 3.3V (hoac 5V)  G   -> GND
+ *   G   -> GND             (KHONG cam INT cua W5500 vao B13!)
  * -------------------------------------------------------------------------
  */
 
@@ -39,67 +30,498 @@
 #include <string.h>
 
 /* =========================================================================
- * 1. CAU HINH PHAN CUNG & HANG SO
+ * 1. CAU HINH CHAN PHAN CUNG (TACH RIENG SPI1 CHO W5500 & SPI2 CHO SD)
  * ========================================================================= */
+/* W5500 Ethernet tren SPI1 */
+#define W5500_SCK_PIN           PA5
+#define W5500_MISO_PIN          PA6
+#define W5500_MOSI_PIN          PA7
+#define W5500_CS_PIN            PB0
+#define W5500_RST_PIN           PA8
+#define W5500_SPI_CLOCK_HZ      2000000UL
+
+/* microSD V474 tren SPI2 */
 #define SD_SCK_PIN              PB13
 #define SD_MISO_PIN             PB14
 #define SD_MOSI_PIN             PB15
 #define SD_CS_PIN               PB12
-
-#define SD_SPI_CLOCK_HZ         4000000UL   /* 4 MHz: on dinh cao tren day jumper */
+#define SD_SPI_CLOCK_HZ         4000000UL
 #define SD_RECOVERY_RETRIES     3
 
-#define DEBUG_BAUDRATE          115200UL
+/* Cau hinh mang Windows ICS (khop 100% w5500.h & gateway_test_server.py) */
+static const uint8_t NET_MAC[6]     = {0x02, 0x08, 0xDC, 0x01, 0x02, 0x03};
+static const uint8_t NET_IP[4]      = {192, 168, 137, 2};
+static const uint8_t NET_SUBNET[4]  = {255, 255, 255, 0};
+static const uint8_t NET_GW[4]      = {192, 168, 137, 1};
+static const uint8_t SERVER_IP[4]   = {192, 168, 137, 1};
 
-#define GATEWAY_REGISTER_COUNT  3
+#define MODBUS_TCP_PORT         5020U
+#define HTTP_SERVER_PORT        8080U
+#define HTTP_SERVER_HOST        "192.168.137.1:8080"
+#define HTTP_SERVER_PATH        "/upload"
+
 #define STATION_ID              "ST01"
-
 #define ENV_STATUS_NORMAL       0U
-#define ENV_STATUS_CALIBRATING  1U
 #define ENV_STATUS_SENSOR_ERROR 2U
-#define ENV_STATUS_WARNING      3U
 
 #define QUEUE_DIR               "/QUEUE"
 #define SAMPLE_FILE             "/ENV_TEST.TXT"
 #define QUEUE_MAX_FILES         1000UL
-
 #define ENVISOFT_MIN_LEN        90U
 #define ENVISOFT_MAX_LEN        256U
 
+#define AUTO_CYCLE_PERIOD_MS    10000UL
+#define DEBUG_BAUDRATE          115200UL
+
+/* Bus SPI1 rieng biet hoan toan cho W5500 (khong dung chung voi SD.h tren SPI2) */
+SPIClass SPI_W5500(W5500_MOSI_PIN, W5500_MISO_PIN, W5500_SCK_PIN);
+
+/* =========================================================================
+ * 2. CAU TRUC DU LIEU & TRANG THAI HE THONG
+ * ========================================================================= */
 typedef struct
 {
-    uint16_t tcp_registers[GATEWAY_REGISTER_COUNT];
-    uint16_t rtu_registers[GATEWAY_REGISTER_COUNT];
+    uint16_t tcp_registers[3];
+    uint16_t rtu_registers[3];
     uint8_t  tcp_valid;
     uint8_t  rtu_valid;
 } GatewayData_t;
 
-typedef enum
+typedef struct
 {
-    POP_EMPTY = 0,
-    POP_OK = 1,
-    POP_SKIPPED_CORRUPT = 2,
-    POP_IO_ERROR = 3
-} QueuePopStatus_t;
+    uint16_t year;
+    uint8_t  month;
+    uint8_t  day;
+    uint8_t  hour;
+    uint8_t  minute;
+    uint8_t  second;
+    bool     synced;
+    uint32_t sync_millis;
+} SoftClock_t;
 
-static char     env_payload[384];
-static uint32_t queue_head = 1;
-static uint32_t queue_tail = 1;
-static bool     sd_ready = false;
-static uint32_t sd_recover_count = 0;
-static uint32_t sd_corrupt_skipped = 0;
+static SoftClock_t g_clock = {2026, 12, 29, 8, 55, 0, false, 0};
+
+static char     g_payload[384];
+static char     g_http_tx[768];
+static char     g_http_rx[512];
+
+static bool     g_w5500_ready = false;
+static bool     g_sd_ready = false;
+static bool     g_auto_mode = true;
+static uint32_t g_queue_head = 1;
+static uint32_t g_queue_tail = 1;
+static uint32_t g_sd_recover_count = 0;
+static uint32_t g_http_ok_count = 0;
+static uint32_t g_sd_stored_count = 0;
+static uint32_t g_sd_forwarded_count = 0;
+static uint32_t g_last_cycle_ms = 0;
+static uint16_t g_local_port_s0 = 50000;
+static uint16_t g_local_port_s1 = 51000;
 
 /* =========================================================================
- * 2. KHOI TAO & TU DONG PHUC HOI THE microSD (SPI2)
+ * 3. DRIVER NATIVE W5500 TREN SPI1 (KHOP 100% w5500.c TREN GITHUB)
+ * ========================================================================= */
+#define W5500_BSB_COMMON        0U
+#define W5500_SOCK_REG(s)       ((uint8_t)((s) * 4U + 1U))
+#define W5500_SOCK_TX(s)        ((uint8_t)((s) * 4U + 2U))
+#define W5500_SOCK_RX(s)        ((uint8_t)((s) * 4U + 3U))
+
+#define W5500_GAR               0x0001U
+#define W5500_SUBR              0x0005U
+#define W5500_SHAR              0x0009U
+#define W5500_SIPR              0x000FU
+#define W5500_PHYCFGR           0x002EU
+#define W5500_VERSIONR          0x0039U
+
+#define Sn_MR                   0x0000U
+#define Sn_CR                   0x0001U
+#define Sn_IR                   0x0002U
+#define Sn_SR                   0x0003U
+#define Sn_PORT                 0x0004U
+#define Sn_DIPR                 0x000CU
+#define Sn_DPORT                0x0010U
+#define Sn_TX_FSR               0x0020U
+#define Sn_TX_WR                0x0024U
+#define Sn_RX_RSR               0x0026U
+#define Sn_RX_RD                0x0028U
+
+#define SOCK_CLOSED             0x00U
+#define SOCK_INIT               0x13U
+#define SOCK_ESTABLISHED        0x17U
+#define SOCK_CLOSE_WAIT         0x1CU
+
+#define CMD_OPEN                0x01U
+#define CMD_CONNECT             0x04U
+#define CMD_DISCON              0x08U
+#define CMD_CLOSE               0x10U
+#define CMD_SEND                0x20U
+#define CMD_RECV                0x40U
+
+static void W5500_WriteBuf(uint8_t bsb, uint16_t addr, const uint8_t *buf, uint16_t len)
+{
+    uint8_t ctrl = (uint8_t)((bsb << 3) | 0x04U); /* Write, VDM */
+    SPI_W5500.beginTransaction(SPISettings(W5500_SPI_CLOCK_HZ, MSBFIRST, SPI_MODE0));
+    digitalWrite(W5500_CS_PIN, LOW);
+    SPI_W5500.transfer((uint8_t)(addr >> 8));
+    SPI_W5500.transfer((uint8_t)(addr & 0xFFU));
+    SPI_W5500.transfer(ctrl);
+    for (uint16_t i = 0; i < len; i++)
+    {
+        SPI_W5500.transfer(buf[i]);
+    }
+    digitalWrite(W5500_CS_PIN, HIGH);
+    SPI_W5500.endTransaction();
+}
+
+static void W5500_ReadBuf(uint8_t bsb, uint16_t addr, uint8_t *buf, uint16_t len)
+{
+    uint8_t ctrl = (uint8_t)((bsb << 3) | 0x00U); /* Read, VDM */
+    SPI_W5500.beginTransaction(SPISettings(W5500_SPI_CLOCK_HZ, MSBFIRST, SPI_MODE0));
+    digitalWrite(W5500_CS_PIN, LOW);
+    SPI_W5500.transfer((uint8_t)(addr >> 8));
+    SPI_W5500.transfer((uint8_t)(addr & 0xFFU));
+    SPI_W5500.transfer(ctrl);
+    for (uint16_t i = 0; i < len; i++)
+    {
+        buf[i] = SPI_W5500.transfer(0x00U);
+    }
+    digitalWrite(W5500_CS_PIN, HIGH);
+    SPI_W5500.endTransaction();
+}
+
+static void W5500_Write8(uint8_t bsb, uint16_t addr, uint8_t val)
+{
+    W5500_WriteBuf(bsb, addr, &val, 1);
+}
+
+static uint8_t W5500_Read8(uint8_t bsb, uint16_t addr)
+{
+    uint8_t v = 0;
+    W5500_ReadBuf(bsb, addr, &v, 1);
+    return v;
+}
+
+static uint16_t W5500_Read16(uint8_t bsb, uint16_t addr)
+{
+    uint8_t b[2] = {0, 0};
+    W5500_ReadBuf(bsb, addr, b, 2);
+    return (uint16_t)(((uint16_t)b[0] << 8) | b[1]);
+}
+
+static void W5500_Write16(uint8_t bsb, uint16_t addr, uint16_t val)
+{
+    uint8_t b[2] = {(uint8_t)(val >> 8), (uint8_t)(val & 0xFFU)};
+    W5500_WriteBuf(bsb, addr, b, 2);
+}
+
+static bool W5500_IsLinkUp(void)
+{
+    if (!g_w5500_ready) return false;
+    uint8_t phy = W5500_Read8(W5500_BSB_COMMON, W5500_PHYCFGR);
+    return ((phy & 0x01U) != 0U);
+}
+
+static bool W5500_Init(void)
+{
+    pinMode(W5500_CS_PIN, OUTPUT);
+    digitalWrite(W5500_CS_PIN, HIGH);
+
+    pinMode(W5500_RST_PIN, OUTPUT);
+    digitalWrite(W5500_RST_PIN, LOW);
+    delay(20);
+    digitalWrite(W5500_RST_PIN, HIGH);
+    delay(150);
+
+    SPI_W5500.begin();
+
+    uint8_t ver = W5500_Read8(W5500_BSB_COMMON, W5500_VERSIONR);
+    Serial.print("[W5500] VERSIONR = 0x");
+    Serial.println(ver, HEX);
+    if (ver != 0x04U)
+    {
+        g_w5500_ready = false;
+        return false;
+    }
+
+    W5500_WriteBuf(W5500_BSB_COMMON, W5500_GAR,  NET_GW,     4);
+    W5500_WriteBuf(W5500_BSB_COMMON, W5500_SUBR, NET_SUBNET, 4);
+    W5500_WriteBuf(W5500_BSB_COMMON, W5500_SHAR, NET_MAC,    6);
+    W5500_WriteBuf(W5500_BSB_COMMON, W5500_SIPR, NET_IP,     4);
+
+    g_w5500_ready = true;
+    return true;
+}
+
+static void W5500_SockClose(uint8_t s)
+{
+    uint8_t reg = W5500_SOCK_REG(s);
+    W5500_Write8(reg, Sn_CR, CMD_CLOSE);
+    uint32_t t0 = millis();
+    while (W5500_Read8(reg, Sn_CR) != 0U && (millis() - t0 < 50)) { delay(1); }
+    W5500_Write8(reg, Sn_IR, 0xFFU);
+}
+
+static bool W5500_SockConnect(uint8_t s, const uint8_t ip[4], uint16_t port, uint16_t *local_port, uint32_t timeout_ms)
+{
+    if (!W5500_IsLinkUp()) return false;
+    uint8_t reg = W5500_SOCK_REG(s);
+
+    W5500_SockClose(s);
+    W5500_Write8(reg, Sn_MR, 0x01U); /* TCP mode */
+    (*local_port)++;
+    if (*local_port > 60000U) *local_port = 50000U;
+    W5500_Write16(reg, Sn_PORT, *local_port);
+    W5500_Write8(reg, Sn_CR, CMD_OPEN);
+
+    uint32_t t0 = millis();
+    while (W5500_Read8(reg, Sn_SR) != SOCK_INIT)
+    {
+        if (millis() - t0 > 200) { W5500_SockClose(s); return false; }
+        delay(2);
+    }
+
+    W5500_WriteBuf(reg, Sn_DIPR, ip, 4);
+    W5500_Write16(reg, Sn_DPORT, port);
+    W5500_Write8(reg, Sn_IR, 0xFFU);
+    W5500_Write8(reg, Sn_CR, CMD_CONNECT);
+
+    t0 = millis();
+    while (millis() - t0 < timeout_ms)
+    {
+        uint8_t sr = W5500_Read8(reg, Sn_SR);
+        if (sr == SOCK_ESTABLISHED) return true;
+        if (sr == SOCK_CLOSED) return false;
+        if (!W5500_IsLinkUp()) { W5500_SockClose(s); return false; }
+        delay(5);
+    }
+    W5500_SockClose(s);
+    return false;
+}
+
+static bool W5500_SockSend(uint8_t s, const uint8_t *data, uint16_t len)
+{
+    uint8_t reg = W5500_SOCK_REG(s);
+    uint8_t txb = W5500_SOCK_TX(s);
+
+    uint16_t ptr = W5500_Read16(reg, Sn_TX_WR);
+    W5500_WriteBuf(txb, ptr, data, len);
+    W5500_Write16(reg, Sn_TX_WR, (uint16_t)(ptr + len));
+    W5500_Write8(reg, Sn_IR, 0x10U); /* Clear SEND_OK */
+    W5500_Write8(reg, Sn_CR, CMD_SEND);
+
+    uint32_t t0 = millis();
+    while (millis() - t0 < 1500)
+    {
+        uint8_t ir = W5500_Read8(reg, Sn_IR);
+        if (ir & 0x10U) { W5500_Write8(reg, Sn_IR, 0x10U); return true; }
+        if (ir & 0x08U) { W5500_Write8(reg, Sn_IR, 0x08U); return false; }
+        delay(2);
+    }
+    return false;
+}
+
+static uint16_t W5500_SockRecv(uint8_t s, uint8_t *buf, uint16_t max_len, uint32_t timeout_ms)
+{
+    uint8_t reg = W5500_SOCK_REG(s);
+    uint8_t rxb = W5500_SOCK_RX(s);
+    uint32_t t0 = millis();
+
+    while (millis() - t0 < timeout_ms)
+    {
+        uint16_t rsr = W5500_Read16(reg, Sn_RX_RSR);
+        if (rsr > 0)
+        {
+            delay(15); /* cho nhan tron goi */
+            rsr = W5500_Read16(reg, Sn_RX_RSR);
+            uint16_t to_read = (rsr > max_len) ? max_len : rsr;
+            uint16_t ptr = W5500_Read16(reg, Sn_RX_RD);
+            W5500_ReadBuf(rxb, ptr, buf, to_read);
+            W5500_Write16(reg, Sn_RX_RD, (uint16_t)(ptr + to_read));
+            W5500_Write8(reg, Sn_CR, CMD_RECV);
+            return to_read;
+        }
+        uint8_t sr = W5500_Read8(reg, Sn_SR);
+        if (sr == SOCK_CLOSED || sr == SOCK_CLOSE_WAIT) break;
+        if (!W5500_IsLinkUp()) break;
+        delay(5);
+    }
+    return 0;
+}
+
+/* =========================================================================
+ * 4. DONG HO MEM UTC+7 DONG BO TU HTTP DATE HEADER
+ * ========================================================================= */
+static uint8_t DaysInMonth(uint16_t y, uint8_t m)
+{
+    static const uint8_t d[12] = {31,28,31,30,31,30,31,31,30,31,30,31};
+    if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0))) return 29;
+    return (m >= 1 && m <= 12) ? d[m - 1] : 30;
+}
+
+static uint8_t ParseMonth(const char *s)
+{
+    static const char *names[12] = {"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
+    for (uint8_t i = 0; i < 12; i++)
+    {
+        if (strncmp(s, names[i], 3) == 0) return i + 1;
+    }
+    return 0;
+}
+
+static void Clock_SyncFromHTTP(const char *resp)
+{
+    const char *p = strstr(resp, "Date: ");
+    if (!p) return;
+    p += 6; /* "Mon, 29 Dec 2026 01:50:12 GMT" */
+    if (strlen(p) < 28) return;
+
+    uint8_t  day   = (uint8_t)atoi(p + 5);
+    uint8_t  month = ParseMonth(p + 8);
+    uint16_t year  = (uint16_t)atoi(p + 12);
+    uint8_t  hour  = (uint8_t)atoi(p + 17);
+    uint8_t  min   = (uint8_t)atoi(p + 20);
+    uint8_t  sec   = (uint8_t)atoi(p + 23);
+
+    if (year < 2020 || year > 2099 || month == 0 || day == 0) return;
+
+    uint32_t sod = (uint32_t)hour * 3600UL + (uint32_t)min * 60UL + sec + (7UL * 3600UL);
+    if (sod >= 86400UL)
+    {
+        sod -= 86400UL;
+        day++;
+        if (day > DaysInMonth(year, month))
+        {
+            day = 1; month++;
+            if (month > 12) { month = 1; year++; }
+        }
+    }
+
+    g_clock.year = year;
+    g_clock.month = month;
+    g_clock.day = day;
+    g_clock.hour = (uint8_t)(sod / 3600UL);
+    g_clock.minute = (uint8_t)((sod % 3600UL) / 60UL);
+    g_clock.second = (uint8_t)(sod % 60UL);
+    g_clock.synced = true;
+    g_clock.sync_millis = millis();
+
+    char ts[24];
+    snprintf(ts, sizeof(ts), "%04u-%02u-%02u %02u:%02u:%02u",
+             g_clock.year, g_clock.month, g_clock.day,
+             g_clock.hour, g_clock.minute, g_clock.second);
+    Serial.print("[RTC] Time synchronized: ");
+    Serial.print(ts);
+    Serial.println(" (UTC+7)");
+}
+
+static void Clock_GetNow(char *ts_out, size_t ts_sz, char *fname_out, size_t fn_sz)
+{
+    uint32_t elapsed = (millis() - g_clock.sync_millis) / 1000UL;
+    uint32_t sod = (uint32_t)g_clock.hour * 3600UL + (uint32_t)g_clock.minute * 60UL + g_clock.second + elapsed;
+    uint16_t y = g_clock.year;
+    uint8_t  m = g_clock.month;
+    uint8_t  d = g_clock.day;
+    while (sod >= 86400UL)
+    {
+        sod -= 86400UL;
+        d++;
+        if (d > DaysInMonth(y, m)) { d = 1; m++; if (m > 12) { m = 1; y++; } }
+    }
+    uint8_t hh = (uint8_t)(sod / 3600UL);
+    uint8_t mm = (uint8_t)((sod % 3600UL) / 60UL);
+    uint8_t ss = (uint8_t)(sod % 60UL);
+
+    snprintf(ts_out, ts_sz, "%04u-%02u-%02u %02u:%02u:%02u", y, m, d, hh, mm, ss);
+    snprintf(fname_out, fn_sz, "%s_%04u%02u%02u_%02u%02u%02u.txt", STATION_ID, y, m, d, hh, mm, ss);
+}
+
+/* =========================================================================
+ * 5. MODBUS TCP CLIENT (SOCKET 0) & HTTP POST UPLOAD (SOCKET 1)
+ * ========================================================================= */
+static bool ModbusTCP_Read3Regs(uint16_t regs_out[3])
+{
+    if (!W5500_SockConnect(0, SERVER_IP, MODBUS_TCP_PORT, &g_local_port_s0, 1200))
+    {
+        return false;
+    }
+
+    /* MBAP + FC03: Start=0, Qty=3 */
+    const uint8_t req[12] = {
+        0x00, 0x01, 0x00, 0x00, 0x00, 0x06,
+        0x01, 0x03, 0x00, 0x00, 0x00, 0x03
+    };
+    uint8_t rx[32] = {0};
+    bool ok = false;
+
+    if (W5500_SockSend(0, req, 12))
+    {
+        uint16_t n = W5500_SockRecv(0, rx, sizeof(rx), 1500);
+        if (n >= 15 && rx[7] == 0x03 && rx[8] == 6)
+        {
+            regs_out[0] = (uint16_t)(((uint16_t)rx[9]  << 8) | rx[10]);
+            regs_out[1] = (uint16_t)(((uint16_t)rx[11] << 8) | rx[12]);
+            regs_out[2] = (uint16_t)(((uint16_t)rx[13] << 8) | rx[14]);
+            ok = true;
+        }
+    }
+    W5500_SockClose(0);
+    return ok;
+}
+
+static bool HTTP_UploadPayload(const char *payload, const char *filename)
+{
+    if (!W5500_SockConnect(1, SERVER_IP, HTTP_SERVER_PORT, &g_local_port_s1, 1500))
+    {
+        return false;
+    }
+
+    size_t plen = strlen(payload);
+    int req_len = snprintf(
+        g_http_tx, sizeof(g_http_tx),
+        "POST " HTTP_SERVER_PATH " HTTP/1.1\r\n"
+        "Host: " HTTP_SERVER_HOST "\r\n"
+        "Content-Type: text/plain; charset=utf-8\r\n"
+        "Content-Length: %u\r\n"
+        "X-Filename: %s\r\n"
+        "Connection: close\r\n\r\n%s",
+        (unsigned int)plen, filename, payload
+    );
+    if (req_len <= 0 || req_len >= (int)sizeof(g_http_tx))
+    {
+        W5500_SockClose(1);
+        return false;
+    }
+
+    bool ok = false;
+    if (W5500_SockSend(1, (const uint8_t *)g_http_tx, (uint16_t)req_len))
+    {
+        uint16_t rx_len = W5500_SockRecv(1, (uint8_t *)g_http_rx, sizeof(g_http_rx) - 1, 2500);
+        if (rx_len > 0)
+        {
+            g_http_rx[rx_len] = '\0';
+            if (strstr(g_http_rx, "200 OK") != NULL)
+            {
+                ok = true;
+            }
+        }
+    }
+    W5500_SockClose(1);
+
+    if (ok)
+    {
+        Clock_SyncFromHTTP(g_http_rx);
+    }
+    return ok;
+}
+
+/* =========================================================================
+ * 6. PHAN HE microSD STORE-AND-FORWARD v2.0 HARDENED (SPI2 @ 4 MHz)
  * ========================================================================= */
 static void SD_SendDummyClocks(void)
 {
     digitalWrite(SD_CS_PIN, HIGH);
     SPI.beginTransaction(SPISettings(400000UL, MSBFIRST, SPI_MODE0));
-    for (int i = 0; i < 10; i++)
-    {
-        SPI.transfer(0xFF);
-    }
+    for (int i = 0; i < 10; i++) SPI.transfer(0xFF);
     SPI.endTransaction();
 }
 
@@ -107,7 +529,6 @@ static bool SD_InitLowLevel(void)
 {
     pinMode(SD_CS_PIN, OUTPUT);
     digitalWrite(SD_CS_PIN, HIGH);
-
     SPI.setMOSI(SD_MOSI_PIN);
     SPI.setMISO(SD_MISO_PIN);
     SPI.setSCLK(SD_SCK_PIN);
@@ -116,24 +537,14 @@ static bool SD_InitLowLevel(void)
     SD_SendDummyClocks();
     delay(10);
 
-    if (!SD.begin(SD_SPI_CLOCK_HZ, SD_CS_PIN))
-    {
-        return false;
-    }
-
-    if (!SD.exists(QUEUE_DIR))
-    {
-        SD.mkdir(QUEUE_DIR);
-    }
+    if (!SD.begin(SD_SPI_CLOCK_HZ, SD_CS_PIN)) return false;
+    if (!SD.exists(QUEUE_DIR)) SD.mkdir(QUEUE_DIR);
     return true;
 }
 
-bool SD_Recover(const char *reason)
+static bool SD_Recover(const char *reason)
 {
-    Serial.print("[SD] RECOVERY triggered (");
-    Serial.print(reason ? reason : "unknown");
-    Serial.println(")...");
-
+    Serial.print("[SD] RECOVERY ("); Serial.print(reason); Serial.println(")...");
     for (int attempt = 1; attempt <= SD_RECOVERY_RETRIES; attempt++)
     {
         SD.end();
@@ -141,779 +552,277 @@ bool SD_Recover(const char *reason)
         pinMode(SD_CS_PIN, OUTPUT);
         digitalWrite(SD_CS_PIN, HIGH);
         delay(50 * attempt);
-
         if (SD_InitLowLevel())
         {
-            sd_ready = true;
-            sd_recover_count++;
-            Serial.print("[SD] RECOVERY OK on attempt ");
-            Serial.println(attempt);
+            g_sd_ready = true;
+            g_sd_recover_count++;
+            Serial.print("[SD] RECOVERY OK on attempt "); Serial.println(attempt);
             return true;
         }
     }
-
-    sd_ready = false;
+    g_sd_ready = false;
     Serial.println("[SD] RECOVERY FAILED!");
     return false;
 }
 
-/* =========================================================================
- * 3. DONG BO HANG DOI TU THE SD (POWER-CYCLE PERSISTENCE)
- * ========================================================================= */
-static bool ParseQueueFilename(const char *name, uint32_t *out_id)
+static bool ParseQueueName(const char *name, uint32_t *out_id)
 {
-    /* Chap nhan dang Q000001.TXT (khong phan biet hoa thuong) */
-    if (!name || strlen(name) != 11)
-    {
-        return false;
-    }
-    if ((name[0] != 'Q' && name[0] != 'q') || name[7] != '.')
-    {
-        return false;
-    }
-    if (!((name[8] == 'T' || name[8] == 't') &&
-          (name[9] == 'X' || name[9] == 'x') &&
-          (name[10] == 'T' || name[10] == 't')))
-    {
-        return false;
-    }
-
+    if (!name || strlen(name) != 11) return false;
+    if ((name[0] != 'Q' && name[0] != 'q') || name[7] != '.') return false;
     uint32_t id = 0;
     for (int i = 1; i <= 6; i++)
     {
-        if (name[i] < '0' || name[i] > '9')
-        {
-            return false;
-        }
-        id = (id * 10UL) + (uint32_t)(name[i] - '0');
+        if (name[i] < '0' || name[i] > '9') return false;
+        id = id * 10UL + (uint32_t)(name[i] - '0');
     }
     *out_id = id;
     return (id > 0);
 }
 
-uint32_t SDQueue_ScanExisting(void)
+static uint32_t SDQueue_ScanExisting(void)
 {
-    if (!sd_ready)
-    {
-        return 0;
-    }
-
-    if (!SD.exists(QUEUE_DIR))
-    {
-        SD.mkdir(QUEUE_DIR);
-        queue_head = 1;
-        queue_tail = 1;
-        return 0;
-    }
-
+    if (!g_sd_ready) return 0;
+    if (!SD.exists(QUEUE_DIR)) { SD.mkdir(QUEUE_DIR); g_queue_head = g_queue_tail = 1; return 0; }
     File dir = SD.open(QUEUE_DIR);
-    if (!dir)
-    {
-        if (!SD_Recover("scan_dir_open"))
-        {
-            return 0;
-        }
-        dir = SD.open(QUEUE_DIR);
-        if (!dir)
-        {
-            return 0;
-        }
-    }
+    if (!dir) return 0;
 
-    uint32_t min_id = 0xFFFFFFFFUL;
-    uint32_t max_id = 0;
-    uint32_t count = 0;
-
+    uint32_t min_id = 0xFFFFFFFFUL, max_id = 0, count = 0;
     while (true)
     {
-        File entry = dir.openNextFile();
-        if (!entry)
-        {
-            break;
-        }
-        if (!entry.isDirectory())
+        File e = dir.openNextFile();
+        if (!e) break;
+        if (!e.isDirectory())
         {
             uint32_t id = 0;
-            if (ParseQueueFilename(entry.name(), &id))
+            if (ParseQueueName(e.name(), &id))
             {
                 if (id < min_id) min_id = id;
                 if (id > max_id) max_id = id;
                 count++;
             }
         }
-        entry.close();
+        e.close();
     }
     dir.close();
-
-    if (count > 0)
-    {
-        queue_head = min_id;
-        queue_tail = max_id + 1;
-    }
-    else
-    {
-        queue_head = 1;
-        queue_tail = 1;
-    }
-
+    if (count > 0) { g_queue_head = min_id; g_queue_tail = max_id + 1; }
+    else           { g_queue_head = 1;      g_queue_tail = 1; }
     return count;
 }
 
-static void SDQueue_PurgeAll(void)
+static bool Envisoft_Validate(const char *buf, size_t len)
 {
-    if (!sd_ready)
-    {
-        return;
-    }
-    File dir = SD.open(QUEUE_DIR);
-    if (!dir)
-    {
-        return;
-    }
-    while (true)
-    {
-        File entry = dir.openNextFile();
-        if (!entry)
-        {
-            break;
-        }
-        if (!entry.isDirectory())
-        {
-            char path[40];
-            snprintf(path, sizeof(path), "%s/%s", QUEUE_DIR, entry.name());
-            entry.close();
-            SD.remove(path);
-        }
-        else
-        {
-            entry.close();
-        }
-    }
-    dir.close();
-    queue_head = 1;
-    queue_tail = 1;
+    if (!buf || len < ENVISOFT_MIN_LEN || len > ENVISOFT_MAX_LEN) return false;
+    if (strncmp(buf, STATION_ID "\r\n", 6) != 0) return false;
+    if (strstr(buf, "TCP_REG0\t") == NULL || strstr(buf, "RTU_REG2\t") == NULL) return false;
+    return (buf[len - 2] == '\r' && buf[len - 1] == '\n');
 }
 
-/* =========================================================================
- * 4. TAO & KIEM TRA PAYLOAD ENVISOFT
- * ========================================================================= */
-int Envisoft_BuildPayload(const GatewayData_t *data,
-                          const char *timestamp,
-                          char *out_buf,
-                          size_t out_size)
+static int Envisoft_Build(const GatewayData_t *d, const char *ts, char *out, size_t sz)
 {
-    uint8_t tcp_status = data->tcp_valid ? ENV_STATUS_NORMAL : ENV_STATUS_SENSOR_ERROR;
-    uint8_t rtu_status = data->rtu_valid ? ENV_STATUS_NORMAL : ENV_STATUS_SENSOR_ERROR;
-
+    uint8_t ts_tcp = d->tcp_valid ? ENV_STATUS_NORMAL : ENV_STATUS_SENSOR_ERROR;
+    uint8_t ts_rtu = d->rtu_valid ? ENV_STATUS_NORMAL : ENV_STATUS_SENSOR_ERROR;
     int len = snprintf(
-        out_buf,
-        out_size,
-        STATION_ID "\r\n"
-        "%s\r\n"
+        out, sz,
+        STATION_ID "\r\n%s\r\n"
         "TCP_REG0\t%u\t%02u\r\n"
         "TCP_REG1\t%u\t%02u\r\n"
         "TCP_REG2\t%u\t%02u\r\n"
         "RTU_REG0\t%u\t%02u\r\n"
         "RTU_REG1\t%u\t%02u\r\n"
         "RTU_REG2\t%u\t%02u\r\n",
-        timestamp,
-        (unsigned int)data->tcp_registers[0], (unsigned int)tcp_status,
-        (unsigned int)data->tcp_registers[1], (unsigned int)tcp_status,
-        (unsigned int)data->tcp_registers[2], (unsigned int)tcp_status,
-        (unsigned int)data->rtu_registers[0], (unsigned int)rtu_status,
-        (unsigned int)data->rtu_registers[1], (unsigned int)rtu_status,
-        (unsigned int)data->rtu_registers[2], (unsigned int)rtu_status
+        ts,
+        d->tcp_registers[0], ts_tcp, d->tcp_registers[1], ts_tcp, d->tcp_registers[2], ts_tcp,
+        d->rtu_registers[0], ts_rtu, d->rtu_registers[1], ts_rtu, d->rtu_registers[2], ts_rtu
     );
-
-    if (len <= 0 || (size_t)len >= out_size)
-    {
-        return -1;
-    }
-    return len;
+    return (len > 0 && (size_t)len < sz) ? len : -1;
 }
 
-bool Envisoft_ValidatePayload(const char *buf, size_t len)
+static bool SDQueue_Push(const char *payload, size_t len)
 {
-    if (!buf || len < ENVISOFT_MIN_LEN || len > ENVISOFT_MAX_LEN)
+    if (!g_sd_ready && !SD_Recover("push")) return false;
+    while ((g_queue_tail - g_queue_head) >= QUEUE_MAX_FILES)
     {
-        return false;
+        char oldp[32];
+        snprintf(oldp, sizeof(oldp), "%s/Q%06lu.TXT", QUEUE_DIR, (unsigned long)g_queue_head);
+        SD.remove(oldp);
+        g_queue_head++;
     }
-    if (strncmp(buf, STATION_ID "\r\n", strlen(STATION_ID) + 2) != 0)
-    {
-        return false;
-    }
-    if (strstr(buf, "TCP_REG0\t") == NULL || strstr(buf, "RTU_REG2\t") == NULL)
-    {
-        return false;
-    }
-    /* Phai ket thuc bang CRLF (khong bi cat giua chung) */
-    if (len < 2 || buf[len - 2] != '\r' || buf[len - 1] != '\n')
-    {
-        return false;
-    }
-    return true;
-}
-
-/* =========================================================================
- * 5. HANG DOI STORE-AND-FORWARD (CO AUTO-RECOVERY & ANTI-DEADLOCK)
- * ========================================================================= */
-bool SDQueue_Push(const char *payload, size_t payload_len, bool verbose)
-{
-    if (!sd_ready && !SD_Recover("push_not_ready"))
-    {
-        return false;
-    }
-
-    /* Ring-buffer protection: neu vuot gioi han, xoa ban tin cu nhat */
-    while ((queue_tail - queue_head) >= QUEUE_MAX_FILES)
-    {
-        char old_path[32];
-        snprintf(old_path, sizeof(old_path), "%s/Q%06lu.TXT", QUEUE_DIR, (unsigned long)queue_head);
-        SD.remove(old_path);
-        queue_head++;
-    }
-
     char path[32];
-    snprintf(path, sizeof(path), "%s/Q%06lu.TXT", QUEUE_DIR, (unsigned long)queue_tail);
-
-    for (int attempt = 0; attempt < 2; attempt++)
+    snprintf(path, sizeof(path), "%s/Q%06lu.TXT", QUEUE_DIR, (unsigned long)g_queue_tail);
+    for (int att = 0; att < 2; att++)
     {
-        if (SD.exists(path))
-        {
-            SD.remove(path);
-        }
-
+        if (SD.exists(path)) SD.remove(path);
         File f = SD.open(path, FILE_WRITE);
         if (f)
         {
-            size_t written = f.write((const uint8_t *)payload, payload_len);
-            f.flush();
-            f.close();
-
-            if (written == payload_len)
-            {
-                if (verbose)
-                {
-                    Serial.print("[SD] STORE PASS -> ");
-                    Serial.print(path);
-                    Serial.print(" (");
-                    Serial.print(written);
-                    Serial.println(" bytes)");
-                }
-                queue_tail++;
-                return true;
-            }
-            /* Ghi thieu byte -> xoa file loi roi thu recover */
-            SD.remove(path);
-        }
-
-        if (attempt == 0)
-        {
-            if (!SD_Recover("push_write_fail"))
-            {
-                break;
-            }
-        }
-    }
-
-    if (verbose)
-    {
-        Serial.print("[SD] FAIL: Khong ghi duoc file sau recovery: ");
-        Serial.println(path);
-    }
-    return false;
-}
-
-QueuePopStatus_t SDQueue_PopAndVerify(char *read_buf, size_t buf_size, size_t *out_len, bool verbose)
-{
-    if (queue_head >= queue_tail)
-    {
-        return POP_EMPTY;
-    }
-
-    if (!sd_ready && !SD_Recover("pop_not_ready"))
-    {
-        return POP_IO_ERROR;
-    }
-
-    char path[32];
-    snprintf(path, sizeof(path), "%s/Q%06lu.TXT", QUEUE_DIR, (unsigned long)queue_head);
-
-    for (int attempt = 0; attempt < 2; attempt++)
-    {
-        if (!SD.exists(path))
-        {
-            /* File khong ton tai (vi du bi xoa ngoai) -> bo qua tranh deadlock */
-            if (verbose)
-            {
-                Serial.print("[SD] WARN: Thieu file ");
-                Serial.print(path);
-                Serial.println(" -> Bo qua (anti-deadlock)");
-            }
-            sd_corrupt_skipped++;
-            queue_head++;
-            return POP_SKIPPED_CORRUPT;
-        }
-
-        File f = SD.open(path, FILE_READ);
-        if (f)
-        {
-            size_t idx = 0;
-            while (f.available() && idx < (buf_size - 1))
-            {
-                read_buf[idx++] = (char)f.read();
-            }
-            read_buf[idx] = '\0';
-            f.close();
-
-            *out_len = idx;
-            SD.remove(path);
-            queue_head++;
-
-            if (!Envisoft_ValidatePayload(read_buf, idx))
-            {
-                sd_corrupt_skipped++;
-                if (verbose)
-                {
-                    Serial.print("[SD] WARN: File hong/cat cut ");
-                    Serial.print(path);
-                    Serial.print(" (");
-                    Serial.print(idx);
-                    Serial.println(" bytes) -> Da loai bo an toan");
-                }
-                return POP_SKIPPED_CORRUPT;
-            }
-
-            if (verbose)
-            {
-                Serial.print("[SD] FORWARD PASS <- ");
-                Serial.print(path);
-                Serial.print(" (");
-                Serial.print(idx);
-                Serial.println(" bytes) [Da xoa khoi hang doi]");
-            }
-            return POP_OK;
-        }
-
-        if (attempt == 0)
-        {
-            if (!SD_Recover("pop_open_fail"))
-            {
-                break;
-            }
-        }
-    }
-
-    if (verbose)
-    {
-        Serial.print("[SD] FAIL: Khong doc duoc file sau recovery: ");
-        Serial.println(path);
-    }
-    return POP_IO_ERROR;
-}
-
-static bool SaveSampleFile(const char *payload, size_t len, bool verbose)
-{
-    for (int attempt = 0; attempt < 2; attempt++)
-    {
-        if (SD.exists(SAMPLE_FILE))
-        {
-            SD.remove(SAMPLE_FILE);
-        }
-        File sf = SD.open(SAMPLE_FILE, FILE_WRITE);
-        if (sf)
-        {
-            size_t w = sf.write((const uint8_t *)payload, len);
-            sf.flush();
-            sf.close();
+            size_t w = f.write((const uint8_t *)payload, len);
+            f.flush(); f.close();
             if (w == len)
             {
-                if (verbose)
-                {
-                    Serial.print("[SD] Da luu /ENV_TEST.TXT (");
-                    Serial.print(w);
-                    Serial.println(" bytes) -> Co the rut the cam PC xem!");
-                }
+                Serial.print("[SD] STORE OK -> "); Serial.print(path);
+                Serial.print(" ("); Serial.print(w); Serial.println(" bytes)");
+                g_queue_tail++;
+                g_sd_stored_count++;
                 return true;
             }
         }
-        if (attempt == 0 && !SD_Recover("sample_file_fail"))
-        {
-            break;
-        }
+        if (att == 0 && !SD_Recover("write_fail")) break;
     }
+    Serial.println("[SD] STORE FAIL!");
     return false;
 }
 
-/* =========================================================================
- * 6. CAC BAI TEST THUC TE (REAL-WORLD TEST SUITE)
- * ========================================================================= */
-bool RunStoreAndForwardSelfTest(void)
+/* Day bu tuan tu FIFO tu /QUEUE tren the SD len HTTP Server */
+static void SDQueue_FlushToServer(uint8_t max_per_cycle)
 {
-    Serial.println("\r\n================================================");
-    Serial.println("  TEST STORE-AND-FORWARD ENVISOFT TREN microSD  ");
-    Serial.println("================================================");
+    if (!g_sd_ready || !W5500_IsLinkUp()) return;
+    uint8_t sent = 0;
 
-    GatewayData_t sample;
-    sample.tcp_registers[0] = 2300;
-    sample.tcp_registers[1] = 150;
-    sample.tcp_registers[2] = 500;
-    sample.rtu_registers[0] = 2500;
-    sample.rtu_registers[1] = 720;
-    sample.rtu_registers[2] = 1200;
-    sample.tcp_valid = 1;
-    sample.rtu_valid = 1;
-
-    Serial.println("\r\n[BUOC 1] Gia lap NGAT MANG -> Luu 3 ban tin vao /QUEUE:");
-    const char *test_times[3] = {
-        "2026-12-28 21:20:00",
-        "2026-12-28 21:20:10",
-        "2026-12-28 21:20:20"
-    };
-
-    uint8_t pass_store = 0;
-    for (int i = 0; i < 3; i++)
+    while (g_queue_head < g_queue_tail && sent < max_per_cycle)
     {
-        int len = Envisoft_BuildPayload(&sample, test_times[i], env_payload, sizeof(env_payload));
-        if (len > 0 && SDQueue_Push(env_payload, (size_t)len, true))
+        char path[32];
+        snprintf(path, sizeof(path), "%s/Q%06lu.TXT", QUEUE_DIR, (unsigned long)g_queue_head);
+        if (!SD.exists(path))
         {
-            pass_store++;
+            g_queue_head++; /* anti-deadlock */
+            continue;
         }
-    }
-
-    Serial.println("\r\n[BUOC 2] Gia lap CO MANG LAI -> Doc nguoc FIFO & kiem tra:");
-    char rx_buf[384];
-    size_t rx_len = 0;
-    uint8_t pass_forward = 0;
-
-    while (queue_head < queue_tail)
-    {
-        QueuePopStatus_t st = SDQueue_PopAndVerify(rx_buf, sizeof(rx_buf), &rx_len, true);
-        if (st == POP_OK)
+        File f = SD.open(path, FILE_READ);
+        if (!f)
         {
-            if (rx_len == 132 && strncmp(rx_buf, "ST01\r\n", 6) == 0)
-            {
-                pass_forward++;
-            }
-            if (pass_forward == 1)
-            {
-                Serial.println("--- Noi dung ban tin doc tu the SD ---");
-                Serial.print(rx_buf);
-                Serial.println("--------------------------------------");
-            }
+            if (!SD_Recover("flush_open")) break;
+            continue;
         }
-        else if (st == POP_IO_ERROR || st == POP_EMPTY)
+        char buf[384];
+        size_t idx = 0;
+        while (f.available() && idx < sizeof(buf) - 1) buf[idx++] = (char)f.read();
+        buf[idx] = '\0';
+        f.close();
+
+        if (!Envisoft_Validate(buf, idx))
         {
+            Serial.print("[SD] WARN: Bo qua file hong "); Serial.println(path);
+            SD.remove(path);
+            g_queue_head++;
+            continue;
+        }
+
+        char fname[48];
+        snprintf(fname, sizeof(fname), "ST01_QUEUE_%06lu.txt", (unsigned long)g_queue_head);
+        if (HTTP_UploadPayload(buf, fname))
+        {
+            SD.remove(path);
+            Serial.print("[FORWARD] PASS <- "); Serial.print(path);
+            Serial.println(" -> HTTP 200 OK (Da xoa khoi SD)");
+            g_queue_head++;
+            g_sd_forwarded_count++;
+            sent++;
+        }
+        else
+        {
+            Serial.println("[FORWARD] Tam dung (Server chua san sang), giu nguyen file tren SD.");
             break;
         }
     }
-
-    Serial.println("\r\n[BUOC 3] Luu file mau /ENV_TEST.TXT de mo kiem tra tren Windows:");
-    int sample_len = Envisoft_BuildPayload(&sample, "2026-12-28 21:20:30", env_payload, sizeof(env_payload));
-    bool sample_ok = (sample_len > 0) && SaveSampleFile(env_payload, (size_t)sample_len, true);
-
-    bool total_pass = (pass_store == 3 && pass_forward == 3 && sample_ok);
-    Serial.println("\r\n================ KET QUA TEST ================");
-    Serial.print("Store   : "); Serial.print(pass_store);   Serial.println("/3");
-    Serial.print("Forward : "); Serial.print(pass_forward); Serial.println("/3 (dung 132 bytes, chuan ST01)");
-    Serial.print("Recover : "); Serial.println(sd_recover_count);
-    Serial.println(total_pass ? "TRANG THAI TONG: >>> PASS 100% <<<"
-                              : "TRANG THAI TONG: >>> FAIL (Kiem tra lai day/nguon the SD) <<<");
-    Serial.println("==============================================\r\n");
-    return total_pass;
-}
-
-bool Test_EdgeCasePayloads(void)
-{
-    Serial.println("\r\n=== [TEST E] EDGE-CASE PAYLOADS (0, 65535, SENSOR ERROR) ===");
-    GatewayData_t cases[3] = {
-        {{0, 0, 0}, {0, 0, 0}, 1, 1},
-        {{65535, 65535, 65535}, {65535, 65535, 65535}, 1, 1},
-        {{1234, 5678, 9012}, {0, 0, 0}, 0, 0}
-    };
-    const char *labels[3] = {"ALL_ZERO", "UINT16_MAX", "TCP_RTU_ERROR_02"};
-    uint8_t passed = 0;
-    char rx_buf[384];
-    size_t rx_len = 0;
-
-    for (int i = 0; i < 3; i++)
-    {
-        int len = Envisoft_BuildPayload(&cases[i], "2026-12-28 22:30:00", env_payload, sizeof(env_payload));
-        bool ok = (len > 0) && SDQueue_Push(env_payload, (size_t)len, false);
-        if (ok)
-        {
-            QueuePopStatus_t st = SDQueue_PopAndVerify(rx_buf, sizeof(rx_buf), &rx_len, false);
-            bool exact = (st == POP_OK) && (rx_len == (size_t)len) && (memcmp(rx_buf, env_payload, len) == 0);
-            if (i == 2)
-            {
-                exact = exact && (strstr(rx_buf, "\t02\r\n") != NULL);
-            }
-            if (exact) passed++;
-            Serial.print("  Case "); Serial.print(labels[i]);
-            Serial.print(" ("); Serial.print(len); Serial.print(" bytes): ");
-            Serial.println(exact ? "PASS" : "FAIL");
-        }
-        else
-        {
-            Serial.print("  Case "); Serial.print(labels[i]); Serial.println(": PUSH FAIL");
-        }
-    }
-
-    bool res = (passed == 3);
-    Serial.print("[TEST E RESULT]: "); Serial.println(res ? "PASS (3/3)" : "FAIL");
-    return res;
-}
-
-bool Test_CorruptedAndMissingFiles(void)
-{
-    Serial.println("\r\n=== [TEST C] CORRUPTED / TRUNCATED / MISSING FILE (ANTI-DEADLOCK) ===");
-    /* 1. Tao 1 file bi cat cut / rac tai queue_tail */
-    uint32_t bad_id = queue_tail;
-    char bad_path[32];
-    snprintf(bad_path, sizeof(bad_path), "%s/Q%06lu.TXT", QUEUE_DIR, (unsigned long)bad_id);
-    File bf = SD.open(bad_path, FILE_WRITE);
-    if (!bf)
-    {
-        Serial.println("  FAIL: Khong tao duoc file gia lap hong");
-        Serial.println("[TEST C RESULT]: FAIL");
-        return false;
-    }
-    bf.print("ST01\r\nTRUNCATED_DATA");
-    bf.flush();
-    bf.close();
-    queue_tail++;
-
-    /* 2. Tao 1 slot bi thieu file (khong ghi file len the) */
-    queue_tail++;
-
-    /* 3. Push 1 ban tin hop le phia sau */
-    GatewayData_t valid_data = {{111, 222, 333}, {444, 555, 666}, 1, 1};
-    int len = Envisoft_BuildPayload(&valid_data, "2026-12-28 22:31:00", env_payload, sizeof(env_payload));
-    bool pushed = (len > 0) && SDQueue_Push(env_payload, (size_t)len, false);
-
-    char rx_buf[384];
-    size_t rx_len = 0;
-    QueuePopStatus_t st1 = SDQueue_PopAndVerify(rx_buf, sizeof(rx_buf), &rx_len, true);
-    QueuePopStatus_t st2 = SDQueue_PopAndVerify(rx_buf, sizeof(rx_buf), &rx_len, true);
-    QueuePopStatus_t st3 = SDQueue_PopAndVerify(rx_buf, sizeof(rx_buf), &rx_len, true);
-
-    bool res = pushed && (st1 == POP_SKIPPED_CORRUPT) && (st2 == POP_SKIPPED_CORRUPT) &&
-               (st3 == POP_OK) && (rx_len == (size_t)len) && (queue_head == queue_tail);
-    Serial.print("[TEST C RESULT]: "); Serial.println(res ? "PASS (Skipped corrupt+missing, forwarded valid)" : "FAIL");
-    return res;
-}
-
-bool Test_PowerCyclePersistence(void)
-{
-    Serial.println("\r\n=== [TEST P] POWER-CYCLE PERSISTENCE (SCAN /QUEUE ON BOOT) ===");
-    SDQueue_PurgeAll();
-
-    GatewayData_t d = {{10, 20, 30}, {40, 50, 60}, 1, 1};
-    int len = Envisoft_BuildPayload(&d, "2026-12-28 22:32:00", env_payload, sizeof(env_payload));
-
-    bool push_ok = true;
-    for (int i = 0; i < 3; i++)
-    {
-        if (!SDQueue_Push(env_payload, (size_t)len, false)) push_ok = false;
-    }
-
-    uint32_t saved_head = queue_head;
-    uint32_t saved_tail = queue_tail;
-
-    /* Gia lap mat dien: xoa sach bien RAM */
-    queue_head = 0;
-    queue_tail = 0;
-
-    uint32_t found = SDQueue_ScanExisting();
-    Serial.print("  Before power-loss: head="); Serial.print(saved_head); Serial.print(", tail="); Serial.println(saved_tail);
-    Serial.print("  After boot scan  : head="); Serial.print(queue_head); Serial.print(", tail="); Serial.print(queue_tail);
-    Serial.print(", found="); Serial.println(found);
-
-    char rx_buf[384];
-    size_t rx_len = 0;
-    uint8_t pop_ok = 0;
-    while (queue_head < queue_tail)
-    {
-        if (SDQueue_PopAndVerify(rx_buf, sizeof(rx_buf), &rx_len, false) == POP_OK)
-        {
-            pop_ok++;
-        }
-        else
-        {
-            break;
-        }
-    }
-
-    bool res = push_ok && (found == 3) && (queue_head == saved_tail) && (pop_ok == 3);
-    Serial.print("[TEST P RESULT]: "); Serial.println(res ? "PASS (3/3 preserved across reboot)" : "FAIL");
-    return res;
-}
-
-bool Test_ManualSDRecovery(void)
-{
-    Serial.println("\r\n=== [TEST R] MANUAL SD RECOVERY (END -> RE-INIT -> READ/WRITE) ===");
-    bool rec_ok = SD_Recover("manual_test");
-    GatewayData_t d = {{777, 888, 999}, {111, 222, 333}, 1, 1};
-    int len = Envisoft_BuildPayload(&d, "2026-12-28 22:33:00", env_payload, sizeof(env_payload));
-    char rx_buf[384];
-    size_t rx_len = 0;
-    bool rw_ok = rec_ok && SDQueue_Push(env_payload, (size_t)len, false) &&
-                 (SDQueue_PopAndVerify(rx_buf, sizeof(rx_buf), &rx_len, false) == POP_OK) &&
-                 (rx_len == (size_t)len);
-    Serial.print("[TEST R RESULT]: "); Serial.println(rw_ok ? "PASS (Recovered & verified R/W)" : "FAIL");
-    return rw_ok;
-}
-
-bool Test_Stress30Cycles(void)
-{
-    Serial.println("\r\n=== [TEST S] STRESS TEST 30 CYCLES (90 FILES + 30 ENV_TEST OVERWRITES) ===");
-    GatewayData_t d = {{2300, 150, 500}, {2500, 720, 1200}, 1, 1};
-    int len = Envisoft_BuildPayload(&d, "2026-12-28 22:34:00", env_payload, sizeof(env_payload));
-    char rx_buf[384];
-    size_t rx_len = 0;
-
-    uint32_t t_start = millis();
-    uint32_t rec_before = sd_recover_count;
-    uint32_t pass_cycles = 0;
-    uint32_t min_ms = 0xFFFFFFFFUL, max_ms = 0;
-
-    for (int c = 1; c <= 30; c++)
-    {
-        uint32_t ct0 = millis();
-        uint8_t s_ok = 0, f_ok = 0;
-        for (int i = 0; i < 3; i++)
-        {
-            if (SDQueue_Push(env_payload, (size_t)len, false)) s_ok++;
-        }
-        for (int i = 0; i < 3; i++)
-        {
-            if (SDQueue_PopAndVerify(rx_buf, sizeof(rx_buf), &rx_len, false) == POP_OK && rx_len == (size_t)len)
-            {
-                f_ok++;
-            }
-        }
-        bool env_ok = SaveSampleFile(env_payload, (size_t)len, false);
-        uint32_t dt = millis() - ct0;
-        if (dt < min_ms) min_ms = dt;
-        if (dt > max_ms) max_ms = dt;
-
-        if (s_ok == 3 && f_ok == 3 && env_ok)
-        {
-            pass_cycles++;
-        }
-        else
-        {
-            Serial.print("  Cycle "); Serial.print(c);
-            Serial.print(" FAIL (S="); Serial.print(s_ok);
-            Serial.print(", F="); Serial.print(f_ok);
-            Serial.print(", ENV="); Serial.print(env_ok ? 1 : 0);
-            Serial.println(")");
-        }
-        if (c % 10 == 0)
-        {
-            Serial.print("  Progress: "); Serial.print(c);
-            Serial.print("/30 cycles done (passed="); Serial.print(pass_cycles);
-            Serial.print(", last="); Serial.print(dt); Serial.println(" ms)");
-        }
-    }
-
-    uint32_t total_ms = millis() - t_start;
-    uint32_t rec_used = sd_recover_count - rec_before;
-    Serial.print("  Total time: "); Serial.print(total_ms);
-    Serial.print(" ms | Per cycle min/avg/max: ");
-    Serial.print(min_ms); Serial.print("/");
-    Serial.print(total_ms / 30UL); Serial.print("/");
-    Serial.print(max_ms); Serial.print(" ms | Recoveries: ");
-    Serial.println(rec_used);
-
-    bool res = (pass_cycles == 30);
-    Serial.print("[TEST S RESULT]: "); Serial.println(res ? "PASS (30/30 cycles, 90/90 files)" : "FAIL");
-    return res;
-}
-
-void PrintSystemInfo(void)
-{
-    Serial.println("\r\n=== [INFO] SYSTEM HEALTH ===");
-    Serial.print("  Uptime (ms)      : "); Serial.println(millis());
-    Serial.print("  SD Ready         : "); Serial.println(sd_ready ? "YES" : "NO");
-    Serial.print("  SPI2 Clock (Hz)  : "); Serial.println(SD_SPI_CLOCK_HZ);
-    Serial.print("  Queue Head/Tail  : "); Serial.print(queue_head); Serial.print(" / "); Serial.println(queue_tail);
-    Serial.print("  Pending in Queue : "); Serial.println(queue_tail > queue_head ? (queue_tail - queue_head) : 0);
-    Serial.print("  SD Recoveries    : "); Serial.println(sd_recover_count);
-    Serial.print("  Corrupt Skipped  : "); Serial.println(sd_corrupt_skipped);
-    Serial.println("============================\r\n");
-}
-
-void RunAllRealWorldTests(void)
-{
-    Serial.println("\r\n################################################");
-    Serial.println("   RUNNING ALL REAL-WORLD ENVISOFT SD TESTS     ");
-    Serial.println("################################################");
-
-    bool r_basic   = RunStoreAndForwardSelfTest();
-    bool r_edge    = Test_EdgeCasePayloads();
-    bool r_corrupt = Test_CorruptedAndMissingFiles();
-    bool r_persist = Test_PowerCyclePersistence();
-    bool r_recover = Test_ManualSDRecovery();
-    bool r_stress  = Test_Stress30Cycles();
-    PrintSystemInfo();
-
-    uint8_t total_ok = (r_basic ? 1 : 0) + (r_edge ? 1 : 0) + (r_corrupt ? 1 : 0) +
-                       (r_persist ? 1 : 0) + (r_recover ? 1 : 0) + (r_stress ? 1 : 0);
-
-    Serial.println("################ FINAL SUMMARY ################");
-    Serial.print("  [T] Basic Store/Forward : "); Serial.println(r_basic   ? "PASS" : "FAIL");
-    Serial.print("  [E] Edge-Case Payloads  : "); Serial.println(r_edge    ? "PASS" : "FAIL");
-    Serial.print("  [C] Corrupt/Missing File: "); Serial.println(r_corrupt ? "PASS" : "FAIL");
-    Serial.print("  [P] Power-Cycle Persist : "); Serial.println(r_persist ? "PASS" : "FAIL");
-    Serial.print("  [R] Manual SD Recovery  : "); Serial.println(r_recover ? "PASS" : "FAIL");
-    Serial.print("  [S] Stress 30x (90 msg) : "); Serial.println(r_stress  ? "PASS" : "FAIL");
-    Serial.print("  TOTAL                   : "); Serial.print(total_ok); Serial.println("/6");
-    Serial.println(total_ok == 6 ? "ALL REAL-WORLD TESTS: >>> PASS 100% <<<"
-                                 : "ALL REAL-WORLD TESTS: >>> FAIL <<<");
-    Serial.println("###############################################\r\n");
 }
 
 /* =========================================================================
- * 7. SETUP & LOOP
+ * 7. CHU KY VAN HANH LIVE: DOC TCP -> UPLOAD HTTP -> STORE / FORWARD SD
  * ========================================================================= */
-void setup()
+static void RunLiveGatewayCycle(void)
 {
-    Serial.begin(DEBUG_BAUDRATE);
-    unsigned long t0 = millis();
-    while (!Serial && (millis() - t0 < 3000)) { ; }
+    GatewayData_t data;
+    data.tcp_registers[0] = 0; data.tcp_registers[1] = 0; data.tcp_registers[2] = 0;
+    data.rtu_registers[0] = 2500; data.rtu_registers[1] = 720; data.rtu_registers[2] = 1200;
+    data.rtu_valid = 1; /* RTU mac dinh hop le khi khong cam USB-RS485 */
 
-    Serial.println("\r\n\r\n[BOOT] BlackPill STM32F401/F411 - Envisoft microSD Hardened v2.0 (SPI2 @ 4MHz)");
-    Serial.println("[INFO] Pins: SCK=B13, MISO=B14, MOSI=B15, CS=B12");
+    bool link = W5500_IsLinkUp();
+    data.tcp_valid = (link && ModbusTCP_Read3Regs(data.tcp_registers)) ? 1 : 0;
 
-    Serial.print("[SD] Dang khoi tao the microSD... ");
-    if (!SD_InitLowLevel())
+    char ts[24], fname[48];
+    Clock_GetNow(ts, sizeof(ts), fname, sizeof(fname));
+    int len = Envisoft_Build(&data, ts, g_payload, sizeof(g_payload));
+    if (len <= 0) return;
+
+    Serial.println("\r\n------------------------------------------------");
+    Serial.print("[CYCLE] Time="); Serial.print(ts);
+    Serial.print(" | PHY="); Serial.print(link ? "UP" : "DOWN");
+    Serial.print(" | TCP=");
+    if (data.tcp_valid)
     {
-        Serial.println("FAIL! Thu recovery...");
-        if (!SD_Recover("boot_init"))
+        Serial.print("["); Serial.print(data.tcp_registers[0]);
+        Serial.print(","); Serial.print(data.tcp_registers[1]);
+        Serial.print(","); Serial.print(data.tcp_registers[2]); Serial.println("]");
+    }
+    else
+    {
+        Serial.println("OFFLINE (status=02)");
+    }
+
+    if (link && HTTP_UploadPayload(g_payload, fname))
+    {
+        g_http_ok_count++;
+        Serial.print("[HTTP] UPLOAD PASS ("); Serial.print(len);
+        Serial.print(" B) -> "); Serial.println(fname);
+        if (g_queue_head < g_queue_tail)
         {
-            Serial.println("[GOI Y] Kiem tra day SPI2 (B12-B15), nguon 5V/3V3, va dinh dang FAT32.");
-            sd_ready = false;
-            return;
+            Serial.print("[FORWARD] Phat hien ");
+            Serial.print(g_queue_tail - g_queue_head);
+            Serial.println(" file ton trong /QUEUE -> Dang day bu len Server...");
+            SDQueue_FlushToServer(10);
         }
     }
     else
     {
-        Serial.println("OK!");
-        sd_ready = true;
+        Serial.println("[NET] Mat mang / Server tat -> Chuyen sang STORE vao microSD!");
+        SDQueue_Push(g_payload, (size_t)len);
+    }
+}
+
+static void PrintStatus(void)
+{
+    Serial.println("\r\n================ TRANG THAI v3.0 UNIFIED ================");
+    Serial.print("W5500 (SPI1): "); Serial.print(g_w5500_ready ? "OK" : "FAIL");
+    Serial.print(" | PHY Link: "); Serial.println(W5500_IsLinkUp() ? "UP (Co cap LAN)" : "DOWN (Rut cap LAN)");
+    Serial.print("microSD V474 (SPI2): "); Serial.print(g_sd_ready ? "OK" : "FAIL");
+    Serial.print(" | Pending in /QUEUE: "); Serial.println((g_queue_tail > g_queue_head) ? (g_queue_tail - g_queue_head) : 0);
+    Serial.print("Thong ke: HTTP_OK="); Serial.print(g_http_ok_count);
+    Serial.print(" | SD_Stored="); Serial.print(g_sd_stored_count);
+    Serial.print(" | SD_Forwarded="); Serial.print(g_sd_forwarded_count);
+    Serial.print(" | Auto10s="); Serial.println(g_auto_mode ? "ON" : "OFF");
+    Serial.println("Lenh: [u] Chay ngay | [f] Day bu SD | [n] Kiem tra W5500 | [m] Bat/Tat Auto | [r] Recover SD | [i] Info");
+    Serial.println("=========================================================");
+}
+
+void setup()
+{
+    Serial.begin(DEBUG_BAUDRATE);
+    uint32_t t0 = millis();
+    while (!Serial && (millis() - t0 < 3000)) { ; }
+
+    Serial.println("\r\n\r\n========================================================");
+    Serial.println("  ENVISOFT GATEWAY v3.0 UNIFIED (W5500 SPI1 + SD SPI2)  ");
+    Serial.println("========================================================");
+
+    /* 1. Khoi tao W5500 tren SPI1 (A5/A6/A7, CS=B0, RST=A8) */
+    if (W5500_Init()) Serial.println("[W5500] INIT OK (IP: 192.168.137.2 -> Server: 192.168.137.1)");
+    else              Serial.println("[W5500] INIT FAIL (Kiem tra A5/A6/A7/B0/A8 & nguon 3.3V/5V)");
+
+    /* 2. Khoi tao microSD V474 tren SPI2 (B13/B14/B15, CS=B12) */
+    if (SD_InitLowLevel())
+    {
+        g_sd_ready = true;
+        uint32_t pending = SDQueue_ScanExisting();
+        Serial.print("[SD] INIT OK (SPI2 4 MHz) | Pending files in /QUEUE: ");
+        Serial.println(pending);
+    }
+    else
+    {
+        Serial.println("[SD] INIT FAIL (Kiem tra B13/B14/B15/B12 & nguon 5V vao V474)");
     }
 
-    uint32_t existing = SDQueue_ScanExisting();
-    Serial.print("[SD] Boot scan /QUEUE: ");
-    Serial.print(existing);
-    Serial.print(" pending files (head=");
-    Serial.print(queue_head);
-    Serial.print(", tail=");
-    Serial.print(queue_tail);
-    Serial.println(")");
-
-    RunStoreAndForwardSelfTest();
-    Serial.println("Lenh Serial: [t] Basic | [e] Edge | [c] Corrupt | [p] Persist | [r] Recover | [s] Stress30 | [i] Info | [a] ALL");
+    PrintStatus();
+    g_last_cycle_ms = millis() - AUTO_CYCLE_PERIOD_MS + 2000UL; /* chay chu ky dau sau 2s */
 }
 
 void loop()
@@ -921,43 +830,17 @@ void loop()
     if (Serial.available())
     {
         char cmd = (char)Serial.read();
-        switch (cmd)
-        {
-            case 't':
-            case 'T':
-                RunStoreAndForwardSelfTest();
-                break;
-            case 'e':
-            case 'E':
-                Test_EdgeCasePayloads();
-                break;
-            case 'c':
-            case 'C':
-                Test_CorruptedAndMissingFiles();
-                break;
-            case 'p':
-            case 'P':
-                Test_PowerCyclePersistence();
-                break;
-            case 'r':
-            case 'R':
-                Test_ManualSDRecovery();
-                break;
-            case 's':
-            case 'S':
-                Test_Stress30Cycles();
-                break;
-            case 'i':
-            case 'I':
-                PrintSystemInfo();
-                break;
-            case 'a':
-            case 'A':
-                RunAllRealWorldTests();
-                break;
-            default:
-                /* Bo qua ky tu khong hop le / CR / LF an toan */
-                break;
-        }
+        if      (cmd == 'u' || cmd == 'U') { RunLiveGatewayCycle(); g_last_cycle_ms = millis(); }
+        else if (cmd == 'f' || cmd == 'F') { SDQueue_FlushToServer(20); }
+        else if (cmd == 'm' || cmd == 'M') { g_auto_mode = !g_auto_mode; PrintStatus(); }
+        else if (cmd == 'n' || cmd == 'N') { W5500_Init(); PrintStatus(); }
+        else if (cmd == 'r' || cmd == 'R') { SD_Recover("manual"); PrintStatus(); }
+        else if (cmd == 'i' || cmd == 'I') { PrintStatus(); }
+    }
+
+    if (g_auto_mode && (millis() - g_last_cycle_ms >= AUTO_CYCLE_PERIOD_MS))
+    {
+        g_last_cycle_ms = millis();
+        RunLiveGatewayCycle();
     }
 }
