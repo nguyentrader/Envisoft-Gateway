@@ -279,7 +279,7 @@ class EnvisoftMonitorApp:
 
         self.log_text = tk.Text(
             log_box, height=10, bg="#111827", fg="#D1FAE5",
-            font=("Consolas", 9.5), relief=tk.FLAT
+            font=("Consolas", 10), relief=tk.FLAT
         )
         self.log_text.pack(fill=tk.BOTH, expand=True)
 
