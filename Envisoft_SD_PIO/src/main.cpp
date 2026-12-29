@@ -11,15 +11,16 @@
  *   - Mat mang (rut cap LAN hoac tat server):
  *       -> Tu dong luu (STORE) ban tin Envisoft vao /QUEUE/Qxxxxxx.TXT tren the SD V474!
  *
- * NOI DAY KHONG DUNG CHAN TREN BLACKPILL DEN:
+ * NOI DAY CHUAN THEO ENVIROMENT GATEWAY (KHONG SUA CHAN GOC):
  *   [W5500 -> SPI1]        [SD V474 -> SPI2]       [ST-Link V2]
- *   A5  -> SCK             B13 -> SCK              DIO -> SWDIO
+ *   A5  -> SCK             B10 -> SCK              DIO -> SWDIO
  *   A6  -> MISO            B14 -> MISO             CLK -> SWCLK
  *   A7  -> MOSI            B15 -> MOSI             G   -> GND
  *   B0  -> CS              B12 -> CS               (bo day 3.3V khi cam USB-C)
  *   A8  -> RST             5V  -> VCC (BAT BUOC 5V)
- *   3V3 -> 3.3V (hoac 5V)  G   -> GND
- *   G   -> GND             (KHONG cam INT cua W5500 vao B13!)
+ *   B13 -> INT             G   -> GND
+ *   3V3 -> 3.3V (hoac 5V)
+ *   G   -> GND
  * -------------------------------------------------------------------------
  */
 
@@ -38,10 +39,11 @@
 #define W5500_MOSI_PIN          PA7
 #define W5500_CS_PIN            PB0
 #define W5500_RST_PIN           PA8
+#define W5500_INT_PIN           PB13
 #define W5500_SPI_CLOCK_HZ      2000000UL
 
-/* microSD V474 tren SPI2 */
-#define SD_SCK_PIN              PB13
+/* microSD V474 tren SPI2 (dung PB10 lam SCK de giu nguyen PB13 cho W5500_INT) */
+#define SD_SCK_PIN              PB10
 #define SD_MISO_PIN             PB14
 #define SD_MOSI_PIN             PB15
 #define SD_CS_PIN               PB12
@@ -223,6 +225,7 @@ static bool W5500_IsLinkUp(void)
 
 static bool W5500_Init(void)
 {
+    pinMode(W5500_INT_PIN, INPUT_PULLUP);
     pinMode(W5500_CS_PIN, OUTPUT);
     digitalWrite(W5500_CS_PIN, HIGH);
 
