@@ -12,12 +12,14 @@ Giao dien giam sat & may chu kiem thu da luong cho Envisoft-Gateway (Nhom N08)
 ---------------------------------------------------------------------------
 """
 
+import ctypes
 import math
 import os
 import queue
 import random
 import socket
 import struct
+import subprocess
 import threading
 import time
 import datetime
@@ -44,6 +46,7 @@ RTU_SLAVE_ID = 1
 state_lock = threading.Lock()
 tcp_registers = [2300, 150, 500]
 rtu_registers = [2500, 720, 1200]
+server_ip_bytes = [192, 168, 137, 1]
 http_accepting = True
 rtu_stop_event = threading.Event()
 rtu_thread = None
@@ -168,13 +171,18 @@ def modbus_rtu_slave_loop(com_port: str):
                             if 1 <= qty <= 10:
                                 with state_lock:
                                     regs = list(rtu_registers)
-                                out_regs = [regs[start_addr + k] if 0 <= (start_addr + k) < len(regs) else 0 for k in range(qty)]
+                                    ipb = list(server_ip_bytes)
+                                # Reg 0..2: RTU sensors | Reg 3..4: Server IPv4 gui tu dong sang STM32
+                                ip_reg3 = ((ipb[0] & 0xFF) << 8) | (ipb[1] & 0xFF)
+                                ip_reg4 = ((ipb[2] & 0xFF) << 8) | (ipb[3] & 0xFF)
+                                full_regs = regs + [ip_reg3, ip_reg4]
+                                out_regs = [full_regs[start_addr + k] if 0 <= (start_addr + k) < len(full_regs) else 0 for k in range(qty)]
                                 pdu = struct.pack(">BBB", RTU_SLAVE_ID, 3, qty * 2) + b"".join(struct.pack(">H", v & 0xFFFF) for v in out_regs)
                                 c = modbus_rtu_crc16(pdu)
                                 resp = pdu + struct.pack("<H", c)
                                 ser.write(resp)
                                 ser.flush()
-                                log_event("MODBUS-RTU", f"STM32 doc FC03 qua {com_port} -> {out_regs}")
+                                log_event("MODBUS-RTU", f"STM32 doc FC03 qua {com_port} -> RTU={out_regs[:3]} (IP={ipb[0]}.{ipb[1]}.{ipb[2]}.{ipb[3]})")
                                 ui_events.put(("refresh", None))
                             del buf[:i + 8]
                             matched = True
@@ -363,6 +371,19 @@ class EnvisoftMonitorApp:
                   relief=tk.FLAT, padx=8, cursor="hand2", command=self.randomize_once).pack(side=tk.LEFT)
         self.refresh_com_ports()
 
+        # Dynamic Server IP row (nhap IP tra tu ipconfig -> gui sang STM32 qua RTU, khong can quyen Admin!)
+        ip_row = tk.Frame(left_box, bg="white")
+        ip_row.pack(fill=tk.X, pady=(0, 8))
+        tk.Label(ip_row, text="IP Laptop (ipconfig):", bg="white", font=("Arial", 9, "bold")).pack(side=tk.LEFT, padx=(0, 4))
+        self.ip_var = tk.StringVar(value="192.168.137.1")
+        self.ip_combo = ttk.Combobox(ip_row, textvariable=self.ip_var, width=16)
+        self.ip_combo.pack(side=tk.LEFT, padx=(0, 6))
+        tk.Button(ip_row, text="Quet IP", bg="#64748B", fg="white", font=("Arial", 8, "bold"),
+                  relief=tk.FLAT, padx=8, cursor="hand2", command=self.refresh_local_ips).pack(side=tk.LEFT, padx=(0, 6))
+        tk.Button(ip_row, text="Gui IP -> STM32", bg="#0284C7", fg="white", font=("Arial", 8, "bold"),
+                  relief=tk.FLAT, padx=10, cursor="hand2", command=self.apply_server_ip).pack(side=tk.LEFT)
+        self.refresh_local_ips()
+
         cols = ("param", "value", "status")
         self.tree = ttk.Treeview(left_box, columns=cols, show="headings", height=6)
         self.tree.heading("param", text="Ma thong so")
@@ -522,6 +543,43 @@ class EnvisoftMonitorApp:
         ]
         self._set_simulated_values(new_tcp, new_rtu)
         self.root.after(2000, self._tick_auto_sim)
+
+    def refresh_local_ips(self):
+        ips = get_local_ipv4s()
+        self.ip_combo["values"] = ips
+        # Uu tien chon 192.168.137.1, sau do toi 169.254.x.x (cap LAN truc tiep)
+        chosen = None
+        if "192.168.137.1" in ips:
+            chosen = "192.168.137.1"
+        else:
+            for ip in ips:
+                if ip.startswith("169.254."):
+                    chosen = ip
+                    break
+        if not chosen and ips:
+            chosen = ips[0]
+        if chosen:
+            self.ip_var.set(chosen)
+            parts = [int(x) for x in chosen.split(".")]
+            with state_lock:
+                server_ip_bytes[:] = parts
+
+    def apply_server_ip(self):
+        raw = self.ip_var.get().strip()
+        parts = raw.split(".")
+        if len(parts) != 4:
+            messagebox.showerror("IP khong hop le", "Vui long nhap dung dinh dang IPv4 (vi du: 169.254.12.34)")
+            return
+        try:
+            nums = [int(p) for p in parts]
+            if any(n < 0 or n > 255 for n in nums) or nums[0] == 0:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("IP khong hop le", "Moi octet phai la so tu 0..255.")
+            return
+        with state_lock:
+            server_ip_bytes[:] = nums
+        log_event("CONTROL", f"Da dat IP Server = {raw} -> STM32 se tu dong cap nhat W5500 qua RTU o chu ky tiep theo!")
 
     def refresh_ui(self):
         with state_lock:

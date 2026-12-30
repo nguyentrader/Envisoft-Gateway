@@ -50,16 +50,16 @@
 #define SD_SPI_CLOCK_HZ         4000000UL
 #define SD_RECOVERY_RETRIES     3
 
-/* Cau hinh mang Windows ICS (khop 100% w5500.h & gateway_test_server.py) */
+/* Cau hinh mang dong (mac dinh 192.168.137.x, tu dong thich nghi theo IP laptop qua RTU!) */
 static const uint8_t NET_MAC[6]     = {0x02, 0x08, 0xDC, 0x01, 0x02, 0x03};
-static const uint8_t NET_IP[4]      = {192, 168, 137, 2};
-static const uint8_t NET_SUBNET[4]  = {255, 255, 255, 0};
-static const uint8_t NET_GW[4]      = {192, 168, 137, 1};
-static const uint8_t SERVER_IP[4]   = {192, 168, 137, 1};
+static uint8_t g_net_ip[4]          = {192, 168, 137, 2};
+static uint8_t g_net_subnet[4]      = {255, 255, 255, 0};
+static uint8_t g_net_gw[4]          = {192, 168, 137, 1};
+static uint8_t g_server_ip[4]       = {192, 168, 137, 1};
+static char    g_http_host[32]      = "192.168.137.1:8080";
 
 #define MODBUS_TCP_PORT         5020U
 #define HTTP_SERVER_PORT        8080U
-#define HTTP_SERVER_HOST        "192.168.137.1:8080"
 #define HTTP_SERVER_PATH        "/upload"
 
 #define STATION_ID              "ST01"
@@ -78,7 +78,7 @@ static const uint8_t SERVER_IP[4]   = {192, 168, 137, 1};
 #define RTU_BAUDRATE            9600UL
 #define RTU_SLAVE_ID            1U
 #define RTU_START_ADDR          0U
-#define RTU_REG_QTY             3U
+#define RTU_REG_QTY             5U  /* Reg 0..2: RTU sensors | Reg 3..4: Server IPv4 tu GUI */
 
 #define AUTO_CYCLE_PERIOD_MS    10000UL
 #define DEBUG_BAUDRATE          115200UL
@@ -256,15 +256,15 @@ static bool W5500_Init(void)
         return false;
     }
 
-    W5500_WriteBuf(W5500_BSB_COMMON, W5500_GAR,  NET_GW,     4);
-    W5500_WriteBuf(W5500_BSB_COMMON, W5500_SUBR, NET_SUBNET, 4);
-    W5500_WriteBuf(W5500_BSB_COMMON, W5500_SHAR, NET_MAC,    6);
-    W5500_WriteBuf(W5500_BSB_COMMON, W5500_SIPR, NET_IP,     4);
+    W5500_WriteBuf(W5500_BSB_COMMON, W5500_GAR,  g_net_gw,     4);
+    W5500_WriteBuf(W5500_BSB_COMMON, W5500_SUBR, g_net_subnet, 4);
+    W5500_WriteBuf(W5500_BSB_COMMON, W5500_SHAR, NET_MAC,      6);
+    W5500_WriteBuf(W5500_BSB_COMMON, W5500_SIPR, g_net_ip,     4);
 
     /* Doc nguoc SIPR de xac nhan 100% SPI1 MOSI/MISO/CS hoat dong chuan */
     uint8_t ip_chk[4] = {0};
     W5500_ReadBuf(W5500_BSB_COMMON, W5500_SIPR, ip_chk, 4);
-    if (memcmp(ip_chk, NET_IP, 4) != 0)
+    if (memcmp(ip_chk, g_net_ip, 4) != 0)
     {
         Serial.println("[W5500] SIPR verify FAIL!");
         g_w5500_ready = false;
@@ -273,6 +273,49 @@ static bool W5500_Init(void)
 
     g_w5500_ready = true;
     return true;
+}
+
+static void Net_AdaptToServerIP(uint8_t ip0, uint8_t ip1, uint8_t ip2, uint8_t ip3)
+{
+    if (ip0 == 0 || ip0 == 127 || ip0 >= 224) return;
+    if (g_server_ip[0] == ip0 && g_server_ip[1] == ip1 &&
+        g_server_ip[2] == ip2 && g_server_ip[3] == ip3)
+    {
+        return; /* IP khong doi */
+    }
+
+    g_server_ip[0] = ip0; g_server_ip[1] = ip1; g_server_ip[2] = ip2; g_server_ip[3] = ip3;
+    snprintf(g_http_host, sizeof(g_http_host), "%u.%u.%u.%u:%u",
+             ip0, ip1, ip2, ip3, (unsigned int)HTTP_SERVER_PORT);
+
+    g_net_ip[0] = ip0;
+    g_net_ip[1] = ip1;
+    g_net_ip[2] = ip2;
+    g_net_ip[3] = (ip3 == 200U) ? 201U : 200U;
+
+    if ((ip0 == 169U && ip1 == 254U) || ip0 == 10U)
+    {
+        g_net_subnet[0] = 255; g_net_subnet[1] = 255; g_net_subnet[2] = 0; g_net_subnet[3] = 0;
+    }
+    else
+    {
+        g_net_subnet[0] = 255; g_net_subnet[1] = 255; g_net_subnet[2] = 255; g_net_subnet[3] = 0;
+    }
+    g_net_gw[0] = ip0; g_net_gw[1] = ip1; g_net_gw[2] = ip2; g_net_gw[3] = 1;
+
+    if (g_w5500_ready)
+    {
+        W5500_WriteBuf(W5500_BSB_COMMON, W5500_GAR,  g_net_gw,     4);
+        W5500_WriteBuf(W5500_BSB_COMMON, W5500_SUBR, g_net_subnet, 4);
+        W5500_WriteBuf(W5500_BSB_COMMON, W5500_SIPR, g_net_ip,     4);
+    }
+
+    Serial.print("[NET] AUTO-ADAPT IP -> Server=");
+    Serial.print(ip0); Serial.print("."); Serial.print(ip1); Serial.print(".");
+    Serial.print(ip2); Serial.print("."); Serial.print(ip3);
+    Serial.print(" | STM32=");
+    Serial.print(g_net_ip[0]); Serial.print("."); Serial.print(g_net_ip[1]); Serial.print(".");
+    Serial.print(g_net_ip[2]); Serial.print("."); Serial.println(g_net_ip[3]);
 }
 
 static void W5500_SockClose(uint8_t s)
@@ -465,7 +508,7 @@ static void Clock_GetNow(char *ts_out, size_t ts_sz, char *fname_out, size_t fn_
  * ========================================================================= */
 static bool ModbusTCP_Read3Regs(uint16_t regs_out[3])
 {
-    if (!W5500_SockConnect(0, SERVER_IP, MODBUS_TCP_PORT, &g_local_port_s0, 1200))
+    if (!W5500_SockConnect(0, g_server_ip, MODBUS_TCP_PORT, &g_local_port_s0, 1200))
     {
         return false;
     }
@@ -495,7 +538,7 @@ static bool ModbusTCP_Read3Regs(uint16_t regs_out[3])
 
 static bool HTTP_UploadPayload(const char *payload, const char *filename)
 {
-    if (!W5500_SockConnect(1, SERVER_IP, HTTP_SERVER_PORT, &g_local_port_s1, 1500))
+    if (!W5500_SockConnect(1, g_server_ip, HTTP_SERVER_PORT, &g_local_port_s1, 1500))
     {
         return false;
     }
@@ -504,12 +547,12 @@ static bool HTTP_UploadPayload(const char *payload, const char *filename)
     int req_len = snprintf(
         g_http_tx, sizeof(g_http_tx),
         "POST " HTTP_SERVER_PATH " HTTP/1.1\r\n"
-        "Host: " HTTP_SERVER_HOST "\r\n"
+        "Host: %s\r\n"
         "Content-Type: text/plain; charset=utf-8\r\n"
         "Content-Length: %u\r\n"
         "X-Filename: %s\r\n"
         "Connection: close\r\n\r\n%s",
-        (unsigned int)plen, filename, payload
+        g_http_host, (unsigned int)plen, filename, payload
     );
     if (req_len <= 0 || req_len >= (int)sizeof(g_http_tx))
     {
@@ -810,7 +853,7 @@ static bool ModbusRTU_Read3Regs(uint16_t out_regs[3])
             delay(2);
         }
 
-        /* Tim frame hop le [ID=1, FC=03, ByteCount=6, ..., CRCLo, CRCHi] */
+        /* Tim frame hop le [ID=1, FC=03, ByteCount=10, ..., CRCLo, CRCHi] */
         for (uint8_t start = 0; (uint8_t)(start + expected_len) <= idx; start++)
         {
             if (rx[start] == RTU_SLAVE_ID &&
@@ -825,6 +868,15 @@ static bool ModbusRTU_Read3Regs(uint16_t out_regs[3])
                     out_regs[0] = (uint16_t)(((uint16_t)rx[start + 3] << 8) | rx[start + 4]);
                     out_regs[1] = (uint16_t)(((uint16_t)rx[start + 5] << 8) | rx[start + 6]);
                     out_regs[2] = (uint16_t)(((uint16_t)rx[start + 7] << 8) | rx[start + 8]);
+                    /* Reg 3..4 chua 4 byte Server IPv4 tu GUI -> tu dong thich nghi IP! */
+                    uint8_t ip0 = rx[start + 9];
+                    uint8_t ip1 = rx[start + 10];
+                    uint8_t ip2 = rx[start + 11];
+                    uint8_t ip3 = rx[start + 12];
+                    if (ip0 != 0U)
+                    {
+                        Net_AdaptToServerIP(ip0, ip1, ip2, ip3);
+                    }
                     return true;
                 }
             }
@@ -843,9 +895,11 @@ static void RunLiveGatewayCycle(void)
     data.tcp_registers[0] = 0; data.tcp_registers[1] = 0; data.tcp_registers[2] = 0;
     data.rtu_registers[0] = 0; data.rtu_registers[1] = 0; data.rtu_registers[2] = 0;
 
+    /* Doc Modbus RTU TRUOC de nhan IP Server moi tu GUI (neu co) roi moi noi TCP/HTTP */
+    data.rtu_valid = ModbusRTU_Read3Regs(data.rtu_registers) ? 1 : 0;
+
     bool link = W5500_IsLinkUp();
     data.tcp_valid = (link && ModbusTCP_Read3Regs(data.tcp_registers)) ? 1 : 0;
-    data.rtu_valid = ModbusRTU_Read3Regs(data.rtu_registers) ? 1 : 0;
 
     char ts[24], fname[48];
     Clock_GetNow(ts, sizeof(ts), fname, sizeof(fname));
